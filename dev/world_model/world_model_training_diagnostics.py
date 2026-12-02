@@ -81,9 +81,12 @@ def event_response_diagnostics(wm, fitted, frames, config):
         extras = np.stack([np.r_[stores[k]['features'][i+step, -len(wm.ACTIONS):],
                                   stores[k]['clock'][i+step]] for k, i, _ in origins])
         latest = np.full((len(origins), len(targets)), np.nan, np.float32)
+        anchor_values = wm.history_anchor(histories, wm.baseline_window_steps(fitted['preprocessing']))
         for j, name in enumerate(targets):
             if name in features:
-                latest[:, j] = histories[:, -1, features.index(name)]
+                # The model was trained against the trailing-mean anchor; feeding the raw
+                # last reading here would score a different estimator than the artifact.
+                latest[:, j] = anchor_values[:, features.index(name)]
         raw = {'sequence': histories, 'extra': extras, 'latest': latest,
                'truth': observed[:, step],
                'sampling_interval_seconds': interval,
@@ -134,65 +137,169 @@ def event_response_diagnostics(wm, fitted, frames, config):
 
 
 def action_response_gate(response, coverage, config):
-    """Decide whether a fitted model is usable as an RL dynamics model.
+    """Check required per-action response diagnostics without overcounting targets.
 
-    Level accuracy is not the gate for offline RL: a policy explores actions, so the
-    model must show a response to them that is distinguishable from doing nothing.
-    Direction agreement near 0.5 is a coin flip, meaning the model has not learned the
-    action effect and a policy would exploit model error rather than learn control.
+    This is a screening diagnostic, not causal validation or full RL authorization.
+    Direction agreement near 0.5 is weak evidence for a directional response.
 
-    The comparison is against the `no_event` cohort in the same diagnostic, so the
-    threshold is measured rather than arbitrary.
+    The gate averages target-level direction results within each unique forecast origin
+    before averaging origins. The no-event cohort is reported as context, not used as a
+    pass criterion.
     """
     options = config.get('action_response_gate', {})
+    minimum_origins = int(options.get('min_origins_per_action', 10))
+    required_actions = options.get('required_actions', config.get('actions'))
+    if required_actions is None:
+        required_actions = ([] if response is None or not len(response) else
+                            sorted(set(response.group) - {'no_event'}))
+    elif isinstance(required_actions, str):
+        required_actions = [required_actions]
+    required_actions = list(dict.fromkeys(required_actions))
     if not options.get('enabled', True):
-        return {'rl_eligible': None, 'gate_status': 'disabled', 'per_action': []}
+        return {'action_response_screen_pass': None, 'rl_eligible': False,
+                'rl_eligibility_status': 'not_assessed', 'gate_status': 'disabled',
+                'gate_scope': 'response screening only; not causal validation or RL approval',
+                'required_actions': required_actions, 'per_action': []}
     if response is None or not len(response):
-        return {'rl_eligible': False, 'gate_status': 'no_response_diagnostics',
+        return {'action_response_screen_pass': False, 'rl_eligible': False,
+                'rl_eligibility_status': 'not_assessed', 'gate_status': 'no_response_diagnostics',
+                'gate_scope': 'response screening only; not causal validation or RL approval',
                 'reason': 'response diagnostics produced no rows',
                 'min_direction_agreement': options.get('min_direction_agreement', .60),
                 'min_events_per_action': options.get('min_events_per_action', 10),
-                'per_action': []}
+                'min_origins_per_action': minimum_origins,
+                'required_actions': required_actions,
+                'failed_required_actions': required_actions,
+                'per_action': [{'action': action, 'status': 'unavailable', 'events': 0,
+                                'origins': 0, 'cultivations': 0,
+                                'direction_agreement': None}
+                               for action in required_actions]}
     minimum_agreement = float(options.get('min_direction_agreement', .60))
     minimum_events = int(options.get('min_events_per_action', 10))
     horizon = options.get('horizon_minutes')
     if horizon is not None:
         response = response[response.horizon_minutes == float(horizon)]
-    available = set(coverage.group) if coverage is not None and len(coverage) else set()
+    # Coverage carries a row per group even when nothing eligible exists, so membership
+    # alone would mark an unavailable action as gradeable.
+    available = (set(coverage.loc[coverage.status.astype(str).str.startswith('available'), 'group'])
+                 if coverage is not None and len(coverage) else set())
+    action_groups = list(dict.fromkeys(required_actions +
+                                       sorted(set(response.group) - {'no_event'})))
     per_action, reasons = [], []
-    for group, rows in response.groupby('group'):
+    for group in action_groups:
+        rows = response[response.group == group]
         decided = rows[rows.direction_correct.notna()]
-        agreement = float(decided.direction_correct.mean()) if len(decided) else float('nan')
-        if group == 'no_event':
-            continue
+        keys = decided[['cultivation', 'origin_index']].drop_duplicates()
+        origins = int(len(keys))
+        cultivations = int(keys.cultivation.nunique()) if origins else 0
+        origin_agreement = decided.groupby(['cultivation', 'origin_index']).direction_correct.mean()
+        agreement = float(origin_agreement.mean()) if len(origin_agreement) else float('nan')
         if group not in available:
             per_action.append({'action': group, 'status': 'unavailable',
-                               'events': 0, 'direction_agreement': None})
-            reasons.append(f'{group}: no eligible event in the validation cohort')
+                               'events': 0, 'origins': 0, 'cultivations': 0,
+                               'direction_agreement': None})
+            if group in required_actions:
+                reasons.append(f'{group}: no eligible event in the validation cohort')
             continue
         status = 'available'
-        if len(decided) < minimum_events:
+        if origins < minimum_origins:
+            status = 'insufficient_origins'
+            if group in required_actions:
+                reasons.append(f'{group}: {origins} independent origins < {minimum_origins}')
+        elif origins < minimum_events:
             status = 'insufficient_events'
-            reasons.append(f'{group}: {len(decided)} decided events < {minimum_events}')
+            if group in required_actions:
+                reasons.append(f'{group}: {origins} decided origins < {minimum_events}')
         elif not np.isfinite(agreement) or agreement < minimum_agreement:
             status = 'weak_response'
-            reasons.append(f'{group}: direction agreement {agreement:.2f} < {minimum_agreement:.2f}')
+            if group in required_actions:
+                reasons.append(f'{group}: direction agreement {agreement:.2f} < {minimum_agreement:.2f}')
         per_action.append({'action': group, 'status': status,
-                           'events': int(len(decided)),
+                           'events': origins, 'origins': origins,
+                           'cultivations': cultivations,
                            'direction_agreement': None if not np.isfinite(agreement) else round(agreement, 4)})
     control = response[(response.group == 'no_event') & response.direction_correct.notna()]
-    control_agreement = float(control.direction_correct.mean()) if len(control) else float('nan')
-    usable = [r for r in per_action if r['status'] == 'available']
-    eligible = bool(usable)
-    return {'rl_eligible': eligible,
+    control_keys = control[['cultivation', 'origin_index']].drop_duplicates()
+    control_by_origin = control.groupby(['cultivation', 'origin_index']).direction_correct.mean()
+    control_agreement = float(control_by_origin.mean()) if len(control_by_origin) else float('nan')
+    statuses = {row['action']: row['status'] for row in per_action}
+    usable = [action for action in action_groups if statuses.get(action) == 'available']
+    eligible = bool(required_actions) and all(statuses.get(action) == 'available'
+                                               for action in required_actions)
+    if not eligible and not reasons:
+        reasons.append('one or more required actions did not pass the response screen')
+    return {'action_response_screen_pass': eligible,
+            'rl_eligible': False,
+            'rl_eligibility_status': 'not_assessed',
+            'gate_scope': 'response screening only; not causal validation or RL approval',
             'gate_status': 'pass' if eligible else 'fail',
-            'reason': '; '.join(reasons) if reasons else 'at least one action shows a graded response',
+            'reason': '; '.join(reasons) if reasons else 'all required actions passed the response screen',
             'min_direction_agreement': minimum_agreement,
             'min_events_per_action': minimum_events,
+            'min_origins_per_action': minimum_origins,
             'control_direction_agreement': (None if not np.isfinite(control_agreement)
                                             else round(control_agreement, 4)),
-            'usable_actions': [r['action'] for r in usable],
+            'control_origins': int(len(control_keys)),
+            'required_actions': required_actions,
+            'failed_required_actions': [action for action in required_actions
+                                       if statuses.get(action) != 'available'],
+            'usable_actions': usable,
             'per_action': per_action}
+
+
+def loss_weight_review(wm, preprocessing):
+    """Per-target effective point-loss weights, grouped by what each channel is.
+
+    The weight is delta_scale/level_std. An output-only label has no input history and a
+    much larger delta spread relative to its level spread than a measured sensor, so it
+    earns a large weight; clipping to the declared bounds then flattens every measured
+    channel to the floor. In the 60S run that put two output-only labels and one derived
+    duplicate roughly four times above every measured channel, which is the mechanism
+    behind a model that stays at its persistence initialization on the sensor channels.
+    """
+    weights = wm.point_loss_weights(preprocessing)
+    targets = wm.target_order(preprocessing)
+    history = wm.feature_order(preprocessing)
+    derived = set((preprocessing.get('derived_outputs') or {}).keys())
+    rows = []
+    for name, weight in zip(targets, weights):
+        kind = 'derived' if name in derived else ('measured' if name in history else 'output_only')
+        rows.append({'target': name, 'kind': kind, 'weight': float(weight)})
+    table = pd.DataFrame(rows)
+    measured = table.loc[table.kind.eq('measured'), 'weight']
+    median = float(measured.median()) if len(measured) else float('nan')
+    table['relative_to_measured_median'] = table.weight / median if np.isfinite(median) and median > 0 else np.nan
+    return table
+
+
+def action_sensitivity(wm, fitted, raw, sigmas=3.):
+    """How far the prediction moves when one action input is perturbed.
+
+    This is the diagnostic the RL gate stands on: a policy explores actions, so a model
+    whose output barely reacts to them cannot be used for control no matter how accurate
+    its levels are. Reported in natural units and as a fraction of the typical prediction
+    error, which is the scale that decides whether the action signal is usable.
+
+    Inputs are already standardised by `wm.transform`, so the perturbation is expressed in
+    those units: `sigmas` standard deviations of the action channel as the model sees it.
+    """
+    prepared = wm.transform(raw, fitted['preprocessing'])
+    baseline, _ = wm.predict(fitted, prepared)
+    error = float(np.median(np.abs(baseline - raw['truth'])))
+    actions = wm.ACTIONS
+    rows = []
+    for index, name in enumerate(actions):
+        perturbed = {key: (value.copy() if isinstance(value, np.ndarray) else value)
+                     for key, value in prepared.items()}
+        perturbed['extra'][:, index] += float(sigmas)
+        moved, _ = wm.predict(fitted, perturbed)
+        shift = float(np.median(np.abs(moved - baseline)))
+        rows.append({'action': name, 'sigmas_perturbed': float(sigmas),
+                     'median_shift_native': shift,
+                     'median_abs_error_native': error,
+                     'shift_fraction_of_error': (shift / error) if error > 0 else np.nan,
+                     'shift_native_per_sigma': shift / float(sigmas)})
+    return pd.DataFrame(rows)
 
 
 def action_coverage_limitations(coverage):

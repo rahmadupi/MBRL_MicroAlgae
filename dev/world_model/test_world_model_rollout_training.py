@@ -49,6 +49,26 @@ class RolloutTrainingTests(unittest.TestCase):
         self.assertTrue(starts.isdisjoint({28, 29, 48, 49, 68, 69, 70, 98, 99}))
         self.assertTrue(all(index.entries[positions, 0] == 11))
 
+    def test_checkpoint_rollout_recomputes_delta_anchor_at_each_step(self):
+        class ConstantDelta(wm.nn.Module):
+            def forward(self, sequence, extra):
+                return wm.torch.ones((len(sequence), 1)), wm.torch.zeros((len(sequence), 1))
+
+        prep = {'features': list(wm.FEATURES), 'targets': [wm.TARGETS[0]],
+                'residual_targets': [wm.TARGETS[0]], 'target_transform': 'delta',
+                'input_mean': [0.] * len(wm.FEATURES),
+                'input_scale': [1.] * len(wm.FEATURES),
+                'delta_mean': [0.], 'delta_scale': [1.], 'training_level_std': [1.],
+                'baseline_window_steps': 1, 'derived_outputs': {}}
+        cohort = {'history': np.zeros((1, 2, len(wm.FEATURES)), dtype=np.float32),
+                  'extra': np.zeros((1, 3, len(wm.ACTIONS) + 3), dtype=np.float32),
+                  'truth': np.array([[[1.], [2.], [3.]]], dtype=np.float32),
+                  'steps_available': 3, 'sampling_interval_seconds': 60,
+                  'observation_operator': 'interval_mean'}
+
+        _, score = wm.score_rollout(ConstantDelta(), cohort, prep, 3)
+        self.assertAlmostEqual(score, 0., places=6)
+
     def test_future_labels_never_enter_inputs_and_actions_align(self):
         config, _, index, prep, _ = self.fixture()
         positions = wm.rollout_training_positions(index, 3)
@@ -166,10 +186,24 @@ class RolloutTrainingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = wm.save_model(fitted, directory, config, prep, [], index, validation, metrics)
             metadata = json.loads(path.read_text())
-            self.assertEqual(metadata['horizon_seconds'], 5)
+            self.assertEqual(metadata['calibration_version'], 2)
+            self.assertEqual(metadata['calibration_method'], 'mixture_moment_scaling_v2_on_training_cohort')
+            self.assertEqual(metadata['prediction_step_seconds'], 5)
+            self.assertEqual(metadata['prediction_step_minutes'], 5 / 60)
+            # A 3-step rollout at 5 seconds forecasts 15 seconds, and the horizon field
+            # must agree with the rollout rather than repeat the step width.
+            self.assertEqual(metadata['prediction_horizon_seconds'], 15)
+            self.assertEqual(metadata['prediction_horizon_minutes'], 15 / 60)
             self.assertEqual(metadata['training_rollout']['horizon_seconds'], 15)
             restored, _ = wm.load_model(path)
+            self.assertEqual(restored['calibration_scales']['version'], 2)
             np.testing.assert_allclose(wm.predict(restored, validation)[0], predicted)
+            legacy_metadata = dict(metadata)
+            legacy_metadata.pop('calibration_version')
+            legacy_metadata.pop('calibration_method')
+            path.write_text(json.dumps(legacy_metadata))
+            legacy, _ = wm.load_model(path)
+            self.assertEqual(legacy['calibration_scales']['version'], 1)
         legacy_path = Path(__file__).parents[1] / 'model/world_model/wm_5s_12targets_proxy_tcn_5STESTFULLTRAINBATCH64.json'
         if legacy_path.exists():
             with self.assertRaisesRegex(ValueError, 'world_model_v5'):

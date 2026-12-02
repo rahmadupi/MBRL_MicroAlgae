@@ -7,7 +7,11 @@ spread, never the mean alone, and fit a separate all-data model for production.
 
 Usage
     python dev/world_model/run_loco.py --algorithms tcn --folds 11 12 13 14 16
+    python dev/world_model/run_loco.py --algorithms tcn --folds 11
     python dev/world_model/run_loco.py --algorithms tcn xgboost --dry-run
+
+`--folds` selects the held-out cultivations; `--cultivations` is the full usable set and
+defaults to the five usable cultivations, so `--folds 11` trains on the other four.
 
 Requires papermill (already used by this project) and an executable "python3"
 kernel. Set --allow-missing to skip folds whose run produces no artifact
@@ -23,20 +27,46 @@ import sys
 ROOT = Path(__file__).resolve().parents[2]
 NOTEBOOKS = Path(__file__).resolve().parent
 DEFAULT_MODEL_ROOT = ROOT / 'dev' / 'world_model' / 'model'
+DEFAULT_CULTIVATIONS = [11, 12, 13, 14, 16]
 
 
 def parse_args():
     parser = ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument('--algorithms', nargs='+', default=['tcn'],
                         help='Algorithm identifiers copied into the training run.')
-    parser.add_argument('--folds', nargs='+', type=int, default=[11, 12, 13, 14, 16],
+    parser.add_argument('--folds', nargs='+', type=int, default=DEFAULT_CULTIVATIONS,
                         help='Cultivations to rotate through the validation slot.')
-    parser.add_argument('--cultivations', nargs='+', type=int, default=None,
-                        help='Full usable set. Defaults to --folds.')
+    parser.add_argument('--cultivations', nargs='+', type=int, default=DEFAULT_CULTIVATIONS,
+                        help='Full usable set; every fold trains on the rest of it. '
+                             'Defaults to the five usable cultivations, not to --folds.')
     parser.add_argument('--prefix', default='wm_12targets_v6')
     parser.add_argument('--seed', type=int, default=44)
     parser.add_argument('--interval', type=int, default=60, choices=[5, 60])
+    parser.add_argument('--rollout-steps', type=int, default=1,
+                        help='Recursive training rollout length in sampling steps. 1 is the '
+                             'one-step objective; 15 at 60-second cadence is a 15-minute horizon.')
+    parser.add_argument('--history-minutes', type=int, default=None,
+                        help='Rolling input history in minutes. The TCN receptive field follows it, '
+                             'so a longer window costs more memory per epoch. Separate from '
+                             '--anchor-minutes and --rollout-steps.')
+    parser.add_argument('--anchor-minutes', type=int, default=None,
+                        help='Delta-anchor length in minutes. Defaults to the scored horizon '
+                             '(rollout_steps x sampling interval), which is the consistent choice.')
     parser.add_argument('--model-root', default=str(DEFAULT_MODEL_ROOT))
+    parser.add_argument('--track', default=None, choices=['full_scalable', 'capped_all_models'],
+                        help='Training-track override. capped_all_models shrinks every family to the '
+                             'same window budget, which is how a genuinely small smoke run stays small.')
+    parser.add_argument('--capped-windows', type=int, default=None,
+                        help='Windows per training cultivation for capped_all_models. Applied to every '
+                             'algorithm in the run, so the comparison stays matched.')
+    parser.add_argument('--epochs', type=int, default=None,
+                        help='Epoch ceiling override for every neural algorithm in the run. Use this to '
+                             'keep a matched smoke run inside a sane budget; it is recorded in metadata.')
+    parser.add_argument('--members', type=int, default=None,
+                        help='Ensemble-member override for the TCN family. Kept identical across arms.')
+    parser.add_argument('--physics-weight', type=float, default=None,
+                        help='Physics-regularisation weight (the pH band from PHYSICS_RULE). The '
+                             'bounds themselves live in the notebook, so this cannot invent one.')
     parser.add_argument('--report', default=None,
                         help='Summary CSV path. Defaults to <model-root>/loco_summary_<prefix>.csv')
     parser.add_argument('--timeout-seconds', type=int, default=None,
@@ -126,7 +156,7 @@ def median_epoch_budget(records, column='selected_epochs'):
 
 def main():
     args = parse_args()
-    cultivations = args.cultivations or args.folds
+    cultivations = args.cultivations
     plan = fold_plan(cultivations, args.folds)
     model_root = Path(args.model_root)
     report_path = Path(args.report) if args.report else model_root / f'loco_summary_{args.prefix}.csv'
@@ -157,7 +187,19 @@ def main():
             'CULTIVATIONS': list(cultivations),
             'FOLD_VALIDATION': holdout,
             'RUN_ID': run_id,
+            'TRAINING_ROLLOUT_STEPS': args.rollout_steps,
+            'BASELINE_WINDOW_MINUTES': (args.anchor_minutes if args.anchor_minutes is not None
+                                        else args.rollout_steps * args.interval // 60 or 1),
+            'TRAINING_TRACK': args.track,
+            'CAPPED_WINDOWS_PER_CULTIVATION': args.capped_windows,
+            'EPOCH_CEILING': args.epochs,
+            'ENSEMBLE_MEMBERS': args.members,
         }
+        if args.physics_weight is not None:
+            # Only injected when requested; passing None would overwrite the notebook's float.
+            parameters['PHYSICS_LOSS_WEIGHT'] = args.physics_weight
+        if args.history_minutes is not None:
+            parameters['HISTORY_MINUTES'] = args.history_minutes
         executed = log_dir / f'{label}_training.ipynb'
         try:
             run_notebook(NOTEBOOKS / 'training.ipynb', parameters, executed, args.timeout_seconds)

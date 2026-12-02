@@ -5,16 +5,15 @@ from io import BytesIO
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
-from matplotlib.colors import PowerNorm
+from matplotlib.colors import PowerNorm, TwoSlopeNorm
 from IPython.display import Image, display
 
 ORDER = ['reference_baseline', 'gru', 'lstm', 'tcn', 'pg_ac_tcn', 'pets_mlp', 'dlinear', 'nhits',
-         'tft', 'dnlssm', 'ridge', 'random_forest', 'xgboost', 'hrp_xgb', 'lightgbm', 'gpr', 'grey_box']
+         'tft', 'ridge', 'random_forest', 'xgboost', 'hrp_xgb', 'lightgbm', 'gpr', 'grey_box']
 NAMES = {'reference_baseline': 'Reference baseline', 'gru': 'GRU', 'lstm': 'LSTM', 'tcn': 'Causal TCN',
          'pg_ac_tcn': 'Physics-guided action-conditioned TCN', 'pets_mlp': 'PETS-style MLP ensemble',
          'dlinear': 'DLinear', 'nhits': 'N-HiTS', 'tft': 'Temporal Fusion Transformer',
-         'dnlssm': 'Deep nonlinear state-space model', 'ridge': 'Ridge ARX',
-         'random_forest': 'Random Forest', 'xgboost': 'XGBoost', 'hrp_xgb': 'HRP-XGBoost ensemble',
+         'ridge': 'Ridge ARX', 'random_forest': 'Random Forest', 'xgboost': 'XGBoost', 'hrp_xgb': 'HRP-XGBoost ensemble',
          'lightgbm': 'LightGBM', 'gpr': 'Gaussian Process', 'grey_box': 'Grey-box (2 targets)'}
 COLORS = dict(zip(ORDER, ['#666666', '#0072B2', '#D55E00', '#009E73', '#56B4E9', '#CC79A7',
                           '#9467BD', '#8C564B', '#E69F00', '#117733', '#AA4499', '#332288',
@@ -96,6 +95,153 @@ def target_error_heatmap(points, targets, label, output_dir, options):
     fig.colorbar(image, ax=axis, label='NRMSE — lower is better; square-root color scale')
     axis.set_title('Which targets are difficult for each model?\n' + label, fontsize=11)
     emit(fig, '02_target_error_heatmap', output_dir, **options)
+
+
+def metric_values(frame, metric):
+    """Return an existing metric or the exactly derived MSE (RMSE squared)."""
+    if metric == 'MSE':
+        if 'RMSE' not in frame:
+            raise ValueError('MSE requires the existing RMSE metric.')
+        return pd.to_numeric(frame['RMSE'], errors='coerce') ** 2
+    if metric not in frame:
+        raise ValueError(f'Evaluation metric {metric!r} is not available.')
+    return pd.to_numeric(frame[metric], errors='coerce')
+
+
+def target_metric_comparison(points, targets, metric, label, output_dir, options):
+    """Plot target-specific native-unit metrics without pooling unlike units."""
+    if points is None or points.empty:
+        return
+    values = metric_values(points, metric)
+    data = points[['algorithm', 'target']].copy()
+    data['_metric_value'] = values.to_numpy(float)
+    data = data.loc[data.target.isin(targets) & np.isfinite(data['_metric_value'])]
+    if data.empty:
+        return
+
+    ncols = 3
+    nrows = math_ceil(len(targets) / ncols)
+    fig, axes = plt.subplots(nrows, ncols, figsize=(18, 3.5 * nrows), squeeze=False)
+    metric_labels = {
+        'MAE': 'MAE', 'RMSE': 'RMSE', 'MSE': 'MSE (derived as RMSE squared)',
+        'marginal_NLL_native_units': 'Marginal predictive NLL',
+        'mean_interval_width_native_units': 'Mean 90% interval width',
+    }
+    skill_metrics = {'baseline_skill', 'anchor_skill', 'persistence_skill'}
+    for axis, target in zip(axes.flat, targets):
+        subset = data.loc[data.target.eq(target)]
+        names = ordered(subset.algorithm.unique())
+        subset = subset.set_index('algorithm').reindex(names).dropna(subset=['_metric_value'])
+        if subset.empty:
+            axis.set_visible(False)
+            continue
+        y = np.arange(len(subset))
+        colors = [COLORS.get(name, '#666666') for name in subset.index]
+        axis.barh(y, subset['_metric_value'].to_numpy(float), color=colors)
+        axis.set_yticks(y, [NAMES.get(name, name) for name in subset.index], fontsize=8)
+        axis.invert_yaxis()
+        unit = target.rsplit('(', 1)[-1][:-1] if '(' in target else 'dimensionless'
+        if metric == 'MSE':
+            unit_label = f'{unit}^2'
+        elif metric in {'MAE', 'RMSE', 'mean_interval_width_native_units'}:
+            unit_label = unit
+        else:
+            unit_label = 'dimensionless' if metric in skill_metrics else 'per-target units'
+        axis.set_xlabel(f'{metric_labels.get(metric, metric)} ({unit_label})', fontsize=8)
+        axis.set_title(TARGET_LABELS.get(target, target), fontsize=10)
+        if metric in skill_metrics:
+            axis.axvline(0., color='#222222', linestyle='--', linewidth=1)
+        axis.grid(axis='x', alpha=.2)
+        for row, value in enumerate(subset['_metric_value'].to_numpy(float)):
+            axis.annotate(f'{value:.3g}', (value, row), xytext=(3 if value >= 0 else -3, 0),
+                          textcoords='offset points', va='center',
+                          ha='left' if value >= 0 else 'right', fontsize=7)
+    for axis in list(axes.flat)[len(targets):]:
+        axis.set_visible(False)
+    direction = ('higher is better' if metric in skill_metrics else
+                 'lower is better; interval width must be read with coverage' if metric == 'mean_interval_width_native_units'
+                 else 'lower is better')
+    fig.suptitle(f'One-step per-target {metric_labels.get(metric, metric)} comparison ({direction})\n{label}', fontsize=11)
+    fig.text(.5, .005,
+             'Each target has its own unit and x-axis scale. Compare models within a target, not bar lengths across targets.',
+             ha='center', fontsize=9)
+    slug = {'marginal_NLL_native_units': 'marginal_nll',
+            'mean_interval_width_native_units': 'interval_width'}.get(metric, metric.lower())
+    emit(fig, f'10_target_{slug}_comparison', output_dir, bottom_margin=.025, **options)
+
+
+def target_skill_heatmap(points, targets, metric, label, output_dir, options):
+    """Show per-target skill relative to the declared reference, centered at zero."""
+    if points is None or points.empty or metric not in points:
+        return
+    names = ordered(points.algorithm.unique())
+    table = points.pivot(index='algorithm', columns='target', values=metric).reindex(
+        index=names, columns=targets)
+    values = table.to_numpy(float)
+    finite = values[np.isfinite(values)]
+    if not finite.size:
+        return
+    limit = max(float(np.max(np.abs(finite))), 1e-8)
+    norm = TwoSlopeNorm(vmin=-limit, vcenter=0., vmax=limit)
+    fig, axis = plt.subplots(figsize=(14, 7))
+    image = axis.imshow(np.ma.masked_invalid(values), cmap='RdYlGn', norm=norm, aspect='auto')
+    axis.set_xticks(range(len(targets)), [TARGET_LABELS.get(t, t) for t in targets], rotation=30, ha='right')
+    axis.set_yticks(range(len(names)), [NAMES.get(n, n) for n in names])
+    for y in range(len(names)):
+        for x in range(len(targets)):
+            value = values[y, x]
+            axis.text(x, y, f'{value:+.2f}' if np.isfinite(value) else 'N/A',
+                      ha='center', va='center', color='black' if not np.isfinite(value) or abs(value) < limit * .55 else 'white',
+                      fontsize=8)
+    baseline_name = ('declared baseline (last observed or training mean)' if metric == 'baseline_skill'
+                     else 'trailing anchor')
+    fig.colorbar(image, ax=axis, label=f'{metric}: positive means better than {baseline_name}')
+    axis.set_title(f'Per-target {metric} relative to {baseline_name}\n{label}', fontsize=11)
+    emit(fig, f'13_target_{metric}_heatmap', output_dir, **options)
+
+
+def recursive_target_metric_curves(recursive, targets, metric, label, output_dir, options):
+    """Plot recursive native-unit errors per target, not pooled across units."""
+    if recursive is None or recursive.empty:
+        return
+    data = recursive.loc[recursive.group.eq('all_readings') & recursive.prediction_status.eq('valid')].copy()
+    if data.empty:
+        return
+    data['_metric_value'] = metric_values(data, metric).to_numpy(float)
+    data = data.loc[data.target.isin(targets) & np.isfinite(data['_metric_value'])]
+    if data.empty:
+        return
+    ncols = 3
+    nrows = math_ceil(len(targets) / ncols)
+    fig, axes = plt.subplots(nrows, ncols, figsize=(18, 3.5 * nrows), squeeze=False)
+    handles = {}
+    for axis, target in zip(axes.flat, targets):
+        subset = data.loc[data.target.eq(target)]
+        if subset.empty:
+            axis.set_visible(False)
+            continue
+        for name in ordered(subset.algorithm.unique()):
+            curve = subset.loc[subset.algorithm.eq(name)].groupby('horizon_minutes')['_metric_value'].mean()
+            line, = axis.plot(curve.index, curve.values, marker='o', color=COLORS.get(name, '#666666'),
+                              linestyle='--' if name == 'reference_baseline' else '-', label=NAMES.get(name, name))
+            handles[name] = line
+        unit = target.rsplit('(', 1)[-1][:-1] if '(' in target else 'dimensionless'
+        if metric == 'MSE':
+            unit = f'{unit}^2'
+        axis.set_title(TARGET_LABELS.get(target, target), fontsize=10)
+        axis.set_xlabel('Forecast horizon (minutes)', fontsize=8)
+        axis.set_ylabel(f'{metric} ({unit})', fontsize=8)
+        axis.grid(alpha=.2)
+    for axis in list(axes.flat)[len(targets):]:
+        axis.set_visible(False)
+    if handles:
+        fig.legend(list(handles.values()), [line.get_label() for line in handles.values()],
+                   loc='lower center', bbox_to_anchor=(.5, .005), ncol=4, fontsize=8)
+    metric_label = f'{metric} (derived as RMSE squared)' if metric == 'MSE' else metric
+    fig.suptitle(f'Recursive per-target {metric_label}\n{label}', fontsize=11)
+    fig.text(.5, .025, 'Each target uses its native unit and its own y-axis scale.', ha='center', fontsize=9)
+    slug = metric.lower()
+    emit(fig, f'15_recursive_target_{slug}_curves', output_dir, bottom_margin=.07, **options)
 
 
 def recursive_error_curves(recursive, label, output_dir, options):

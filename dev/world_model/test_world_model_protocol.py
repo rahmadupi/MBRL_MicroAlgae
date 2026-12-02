@@ -81,6 +81,16 @@ class WorldModelProtocolTests(unittest.TestCase):
             np.testing.assert_allclose(extra.numpy(),prepared['extra'][0],rtol=1e-6,atol=1e-6)
             np.testing.assert_allclose(target.numpy(),prepared['y'][0],rtol=1e-6,atol=1e-6)
 
+    def test_transform_fills_last_reference_for_output_only_targets(self):
+        frame=example_frame(80);config=settings()
+        index=wm.WindowIndex({11:frame},config,12);prep=wm.fit_preprocessing(index,{11:frame})
+        prepared=wm.transform(index.raw_batch([0,1]),prep)
+        targets,features=wm.target_order(prep),wm.feature_order(prep)
+        for j,name in enumerate(targets):
+            if name not in features:
+                self.assertTrue(np.isfinite(prepared['raw']['last'][:,j]).all())
+                np.testing.assert_array_equal(prepared['raw']['last'][:,j],prepared['raw']['latest'][:,j])
+
     def test_gap_exclusion_and_explicit_cohort_reconstruction(self):
         frame=example_frame();frame.loc[frame.index>=400,'timestamp']+=pd.Timedelta(hours=1)
         config=settings();raw,_=wm.raw_windows({11:frame},config,30)

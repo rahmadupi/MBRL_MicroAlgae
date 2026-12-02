@@ -37,8 +37,20 @@ class TSSHistoryTests(unittest.TestCase):
         changes = (boundaries['truth'] - baseline).astype(np.float64)
         np.testing.assert_array_equal(prep['delta_mean'], changes.mean(axis=0))
         np.testing.assert_array_equal(prep['delta_scale'], changes.std(axis=0))
-        expected_weights = np.array(prep['delta_scale']) / np.array(prep['training_level_std'])
-        expected_weights /= np.sqrt(np.mean(expected_weights**2))
+        measured_mask = np.array([name in prep['features'] and name not in (prep.get('derived_outputs') or {})
+                                  for name in prep['targets']])
+        expected_weights = np.array(prep['delta_scale'], dtype=float) / np.array(prep['training_level_std'], dtype=float)
+        expected_weights /= np.sqrt(np.mean(expected_weights[measured_mask]**2))
+        # Derived outputs carry no network column; output-only labels take the explicit
+        # share so they cannot dominate the measured sensors.
+        for name in (prep.get('derived_outputs') or {}):
+            expected_weights[prep['targets'].index(name)] = 0.
+        for j, name in enumerate(prep['targets']):
+            if name not in prep['features'] and name not in (prep.get('derived_outputs') or {}):
+                expected_weights[j] = prep['output_only_loss_weight']
+        bounds = prep.get('point_loss_weight_bounds')
+        if bounds is not None:
+            expected_weights[measured_mask] = np.clip(expected_weights[measured_mask], *bounds)
         np.testing.assert_allclose(wm.point_loss_weights(prep), expected_weights, rtol=1e-6)
         seq, extra, y = wm.LazyWindows(index, prep)[0]
         raw = index.raw_batch([0])

@@ -207,3 +207,12 @@ Do not break or simplify away the required structure to meet a time budget, add 
 - Display reports in the notebook. Label units, data splits, model/run names, and horizons. Never fabricate results or retain stale outputs that appear to describe changed code.
 - After an authorized code change, check the notebook structure and artifact paths. Run the relevant cells when dependencies/data permit; distinguish structural checks from an executed training/evaluation run.
 - Creating or polishing these instructions does not authorize starting model training. Execute training only as part of a user-authorized implementation/run task.
+
+## Running the world-model tests
+
+```bash
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONPATH=dev/world_model:dev/dataset_eda \
+  python -m pytest dev/world_model -q
+```
+
+`PYTHONPATH` makes `world_models` and `dataset_quality` importable from the sibling EDA folder. Disabling plugin autoload avoids a broken third-party entry point (`platformdirs.pytest_plugin`) that otherwise aborts collection before any test runs. Neural tests need PyTorch importable and skip themselves when it is absent.

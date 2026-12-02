@@ -138,6 +138,7 @@ class RecoveryTests(unittest.TestCase):
             import pandas as pd
             namespace = {'wm': wm, 'wd': diagnostics, 'wp': wm.wp, 'np': np, 'pd': pd,
                          'CONFIG': config, 'validation': validation, 'raw_validation': validation['raw'],
+                         'uncertainty_reference': None, 'uncertainty_reference_count': 0,
                          'preprocessing': prep, 'validation_frames': {14: example_frame(100, cultivation=14)},
                          'display': lambda *args: None, 'Markdown': str}
             exec(compile(ast.Module(body=[node], type_ignores=[]), '<notebook report>', 'exec'), namespace)

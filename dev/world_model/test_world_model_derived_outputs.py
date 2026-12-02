@@ -36,7 +36,8 @@ def preprocessing(config):
             'training_level_std': [1.0] * count,
             'derived_outputs': config.get('derived_outputs') or {},
             'headline_targets': list(config.get('headline_targets') or []),
-            'point_loss_weight_bounds': config.get('point_loss_weight_bounds')}
+            'point_loss_weight_bounds': config.get('point_loss_weight_bounds'),
+            'output_only_loss_weight': config.get('output_only_loss_weight', .25)}
 
 
 class DerivedOutputTests(unittest.TestCase):
@@ -118,6 +119,35 @@ class HeadlineMetricTests(unittest.TestCase):
         # Perfect prediction gives zero error on every scored channel.
         self.assertAlmostEqual(score, 0.0, places=12)
 
+    def test_persistence_reference_is_the_last_observed_value(self):
+        prep = preprocessing(settings())
+        rng = np.random.default_rng(7)
+        truth = np.abs(rng.normal(10, 1, (6, len(TARGETS))))
+        latest = truth + 5.0   # trailing-mean anchor, far from the truth
+        last = truth + 0.5     # holding the last reading, much closer
+        predicted = truth + 1.0
+        table, _ = wm.point_metrics(truth, predicted, latest, prep, last=last)
+        row = table.set_index('target').loc['1_tds(ppm)']
+        self.assertAlmostEqual(row.baseline_RMSE, np.sqrt(np.mean((last[:, 0] - truth[:, 0]) ** 2)), places=5)
+        self.assertAlmostEqual(row.anchor_RMSE, np.sqrt(np.mean((latest[:, 0] - truth[:, 0]) ** 2)), places=5)
+        # The model loses to holding the last reading but wins against the weaker anchor.
+        self.assertLess(row.baseline_skill, row.anchor_skill)
+        self.assertEqual(table.attrs['baseline_reference'], 'last_observed_value')
+
+    def test_macro_all_does_not_double_count_a_derived_channel(self):
+        prep = preprocessing(settings())
+        rng = np.random.default_rng(8)
+        truth = np.abs(rng.normal(10, 1, (6, len(TARGETS))))
+        columns = {name: i for i, name in enumerate(TARGETS)}
+        truth[:, columns[TSS]] = 1.5 * truth[:, columns[TURBIDITY]]
+        predicted = truth + 0.1
+        predicted[:, columns[TSS]] += 100.0   # ruin only the derived channel
+        table, _ = wm.point_metrics(truth, predicted, truth, prep)
+        measured = [name for name in TARGETS if name != TSS]
+        errors = np.sqrt(np.mean((predicted[:, [columns[n] for n in measured]] -
+                                  truth[:, [columns[n] for n in measured]]) ** 2, axis=0))
+        self.assertAlmostEqual(table.attrs['macro_NRMSE_all'], float(np.mean(errors)), places=5)
+
     def test_without_declaration_headline_falls_back_to_measured(self):
         prep = preprocessing(settings(headline=False))
         names = wm.headline_target_names(prep)
@@ -126,19 +156,112 @@ class HeadlineMetricTests(unittest.TestCase):
 
 
 class PointLossWeightTests(unittest.TestCase):
-    def test_bounds_clip_extreme_weights(self):
+    def test_bounds_clip_extreme_measured_weights(self):
         prep = preprocessing(settings())
+        prep['features'] = [name for name in prep['features'] if name not in wm.ACTIONS]
         prep['training_level_std'] = [1.0] + [1e6] * (len(TARGETS) - 1)
         unbounded = wm.point_loss_weights({**prep, 'point_loss_weight_bounds': None})
         bounded = wm.point_loss_weights({**prep, 'point_loss_weight_bounds': [0.5, 2.0]})
         self.assertGreater(float(unbounded.max()), 2.0)
         self.assertLessEqual(float(bounded.max()), 2.0 + 1e-6)
-        self.assertGreaterEqual(float(bounded.min()), 0.5 - 1e-6)
+        measured = [i for i, name in enumerate(TARGETS)
+                    if name in prep['features'] and name not in (prep.get('derived_outputs') or {})]
+        self.assertGreaterEqual(float(bounded[measured].min()), 0.5 - 1e-6)
+
+    def test_output_only_labels_get_an_explicit_share_not_the_ratio(self):
+        """Their delta/level ratio is ~1.0 and would otherwise dominate every sensor."""
+        prep = preprocessing(settings())
+        # Give the output-only labels a ratio of ~1.0 and the measured ones ~0.05.
+        prep['training_level_std'] = [100. if name not in ('biomassa_estimasi(g/L)', '1_bod(mg/L)') else .3
+                                      for name in TARGETS]
+        prep['delta_scale'] = [5. if name not in ('biomassa_estimasi(g/L)', '1_bod(mg/L)') else .3
+                               for name in TARGETS]
+        weights = wm.point_loss_weights(prep)
+        table = dict(zip(TARGETS, weights))
+        measured = [name for name in TARGETS
+                    if name in prep['features'] and name not in (prep.get('derived_outputs') or {})]
+        for name in ('biomassa_estimasi(g/L)', '1_bod(mg/L)'):
+            self.assertLess(table[name], max(table[n] for n in measured) * 2,
+                            'output-only label must not dominate the measured sensors')
+            self.assertAlmostEqual(table[name], prep['output_only_loss_weight'], places=6)
+
+    def test_derived_weight_does_not_enter_the_normalisation(self):
+        prep = preprocessing(settings())
+        weights = wm.point_loss_weights(prep)
+        self.assertEqual(dict(zip(TARGETS, weights))[TSS], 0.)
+
+    def test_review_reports_the_weighting_that_is_in_force(self):
+        import world_model_training_diagnostics as wd
+        prep = preprocessing(settings())
+        prep['training_level_std'] = [100.] * 9 + [.3, 100., 100.]
+        prep['delta_scale'] = [1.] * 9 + [.3, 100., 100.]
+        table = wd.loss_weight_review(wm, prep)
+        self.assertEqual(set(table.kind), {'measured', 'output_only', 'derived'})
+        measured = table.loc[table.kind.eq('measured'), 'weight'].median()
+        output = table.loc[table.kind.eq('output_only'), 'weight']
+        self.assertTrue((output <= measured).all(),
+                        'output-only labels must not outweigh the measured median')
+        self.assertEqual(table.loc[table.target.eq(TSS), 'weight'].item(), 0.)
 
     def test_bounds_are_validated(self):
         prep = preprocessing(settings(bounds=[2.0, 0.5]))
         with self.assertRaises(ValueError):
             wm.point_loss_weights(prep)
+
+    def test_output_only_share_is_validated(self):
+        prep = preprocessing(settings())
+        prep['output_only_loss_weight'] = -1.
+        with self.assertRaises(ValueError):
+            wm.point_loss_weights(prep)
+
+
+class ActionSensitivityTests(unittest.TestCase):
+    """A model that ignores its action input must be visibly reported as doing so."""
+
+    def test_inert_model_is_reported_as_inert(self):
+        import world_models as wm_local
+        import world_model_training_diagnostics as wd
+        rng = np.random.default_rng(5)
+        rows, targets = 6, len(TARGETS)
+        prepared = {'extra': np.zeros((rows, len(wm_local.ACTIONS) + 3), np.float32),
+                    'sequence': np.zeros((rows, 2, len(wm_local.FEATURES)), np.float32),
+                    'y': rng.normal(size=(rows, targets)).astype(np.float32)}
+        raw = {'truth': rng.normal(size=(rows, targets)).astype(np.float32)}
+        truth = raw['truth']
+
+        fitted = {'preprocessing': {'input_scale': [1.] * (len(wm_local.FEATURES))}}
+
+        stub = type('Stub', (), {
+            'transform': staticmethod(lambda raw_arg, prep_arg: prepared),
+            # Prediction ignores the action vector entirely: a constant.
+            'predict': staticmethod(lambda fitted, prep: (np.zeros_like(truth), None)),
+            'ACTIONS': wm_local.ACTIONS})()
+        table = wd.action_sensitivity(stub, fitted, raw)
+        self.assertEqual(len(table), len(wm_local.ACTIONS))
+        self.assertTrue((table.median_shift_native.abs() < 1e-9).all())
+        self.assertTrue((table.shift_fraction_of_error.abs() < 1e-9).all())
+
+    def test_responsive_model_is_reported_as_responsive(self):
+        import world_models as wm_local
+        import world_model_training_diagnostics as wd
+        rows, targets = 6, len(TARGETS)
+        prepared = {'extra': np.full((rows, len(wm_local.ACTIONS) + 3), .5, np.float32),
+                    'sequence': np.zeros((rows, 2, len(wm_local.FEATURES)), np.float32),
+                    'y': np.ones((rows, targets), np.float32)}
+        raw = {'truth': np.ones((rows, targets), np.float32)}
+
+        fitted = {'preprocessing': {'input_scale': [1.] * (len(wm_local.FEATURES))}}
+
+        # Prediction is just the first action channel, so perturbing it moves the output.
+        def predict(fitted, prep):
+            return np.repeat(prep['extra'][:, :1], targets, axis=1).astype(np.float32), None
+
+        stub = type('Stub', (), {
+            'transform': staticmethod(lambda raw_arg, prep_arg: prepared),
+            'predict': staticmethod(predict), 'ACTIONS': wm_local.ACTIONS})()
+        table = wd.action_sensitivity(stub, fitted, raw)
+        self.assertGreater(table.median_shift_native.iloc[0], 0.)
+        self.assertTrue(np.isfinite(table.shift_fraction_of_error).all())
 
 
 class SilentlyIgnoredSettingTests(unittest.TestCase):
@@ -267,7 +390,7 @@ class NeuralForwardShapeTests(unittest.TestCase):
                 'dilations': [1, 2, 4, 8], 'head_dropout': 0.0,
                 'head_layout': 'shared',
                 'head_groups': {'shared': list(range(len(self.TARGETS)))},
-                'attention_heads': 2, 'latent_size': 4,
+                'attention_heads': 2,
                 'sensor_channels': len(wm.FEATURES) - len(wm.ACTIONS),
                 'action_channels': len(wm.ACTIONS),
                 'moving_average_kernel': 5, 'pool_scales': [1, 4, 16],
@@ -405,11 +528,119 @@ class RolloutSelectionTests(unittest.TestCase):
         self.assertIsNone(signature.parameters['validation_frames'].default)
 
 
+class UncertaintyCalibrationTests(unittest.TestCase):
+    def test_v2_multiplier_uses_mixture_residual_moment_and_increases_variance(self):
+        distribution = {'component_means': np.zeros((1, 4, 1)),
+                        'component_variances': np.ones((1, 4, 1)),
+                        'uncertainty_mode': None}
+        prepared = {'y': np.full((4, 1), 2.)}
+        scales = wm.calibration_scales(distribution, prepared, {})
+        np.testing.assert_allclose(scales, [4.])
+
+        calibrated = wm.apply_calibration(distribution, {'version': 2, 'values': scales})
+        np.testing.assert_allclose(calibrated['component_variances'], 4.)
+        np.testing.assert_allclose(calibrated['component_means'].mean(axis=0), 0.)
+        self.assertEqual(calibrated['calibration_version'], 2)
+
+    def test_v2_preserves_mixture_mean_and_recomputes_ensemble_spread(self):
+        distribution = {'component_means': np.array([[[-1.]], [[1.]]]),
+                        'component_variances': np.ones((2, 1, 1)),
+                        'uncertainty_mode': 'ensemble_std',
+                        'model_uncertainty': np.ones((1, 1))}
+        calibrated = wm.apply_calibration(distribution, {'version': 2, 'values': [4.]})
+        np.testing.assert_allclose(calibrated['component_means'].mean(axis=0), [[0.]])
+        np.testing.assert_allclose(calibrated['component_means'], [[[-2.]], [[2.]]])
+        np.testing.assert_allclose(calibrated['component_variances'], 4.)
+        np.testing.assert_allclose(calibrated['model_uncertainty'], [[2.]])
+
+    def test_v2_improves_second_moment_coverage_and_nll_on_calibration_cohort(self):
+        distribution = {'component_means': np.zeros((1, 5, 1)),
+                        'component_variances': np.ones((1, 5, 1))}
+        prepared = {'y': np.full((5, 1), 2.)}
+        preprocessing = {'targets': ['target'], 'delta_scale': [1.]}
+        before = wm.uncertainty_metrics(distribution, prepared, preprocessing).iloc[0]
+        factor = wm.calibration_scales(distribution, prepared, preprocessing)
+        after_distribution = wm.apply_calibration(
+            distribution, {'version': 2, 'values': factor})
+        after = wm.uncertainty_metrics(after_distribution, prepared, preprocessing).iloc[0]
+        self.assertEqual(before['coverage_90pct'], 0.)
+        self.assertEqual(after['coverage_90pct'], 1.)
+        self.assertGreater(after['mean_interval_width_native_units'],
+                           before['mean_interval_width_native_units'])
+        self.assertLess(after['marginal_NLL_native_units'], before['marginal_NLL_native_units'])
+
+    def test_unversioned_scale_retains_historical_v1_behavior(self):
+        distribution = {'component_means': np.zeros((1, 1, 1)),
+                        'component_variances': np.ones((1, 1, 1)),
+                        'model_uncertainty': np.ones((1, 1))}
+        calibrated = wm.apply_calibration(distribution, [4.])
+        np.testing.assert_allclose(calibrated['component_variances'], .25)
+        np.testing.assert_allclose(calibrated['model_uncertainty'], .5)
+        self.assertEqual(calibrated['calibration_version'], 1)
+
+    def test_unknown_or_invalid_calibration_is_rejected(self):
+        distribution = {'component_means': np.zeros((1, 1, 1)),
+                        'component_variances': np.ones((1, 1, 1))}
+        with self.assertRaisesRegex(ValueError, 'Unsupported calibration version'):
+            wm.apply_calibration(distribution, {'version': 3, 'values': [1.]})
+        with self.assertRaisesRegex(ValueError, 'finite and positive'):
+            wm.apply_calibration(distribution, {'version': 2, 'values': [0.]})
+
+
+class UncertaintyCohortTests(unittest.TestCase):
+    def test_identical_or_overlapping_anchor_cohorts_are_not_evaluated(self):
+        fitted = {'uncertainty_mode': 'ensemble_std'}
+        cohort = {'raw': {'anchors': [{'cultivation': 13, 'index': 100}]}}
+        same = wm.uncertainty_discrimination(fitted, cohort, cohort, {})
+        overlap = wm.uncertainty_discrimination(
+            fitted, cohort,
+            {'raw': {'anchors': [{'cultivation': 13, 'index': 100},
+                                 {'cultivation': 14, 'index': 200}]}}, {})
+        self.assertEqual(same['status'], 'not_evaluated')
+        self.assertEqual(overlap['status'], 'not_evaluated')
+        self.assertEqual(overlap['overlapping_anchors'], 1)
+
+    def test_missing_anchor_identity_is_not_reported_as_discrimination(self):
+        fitted = {'uncertainty_mode': 'ensemble_std'}
+        result = wm.uncertainty_discrimination(fitted, {'raw': {}}, {'raw': {}}, {})
+        self.assertEqual(result['status'], 'not_evaluated')
+        self.assertIn('anchor identities', result['interpretation'])
+
+    def test_disjoint_cohorts_are_reported_and_zero_reference_stays_undefined(self):
+        from unittest.mock import patch
+        fitted = {'uncertainty_mode': 'ensemble_std'}
+        in_cohort = {'raw': {'anchors': [{'cultivation': 11, 'index': 10}]}}
+        heldout = {'raw': {'anchors': [{'cultivation': 14, 'index': 20}]}}
+        distributions = [(np.zeros((1, 1)), {'model_uncertainty': np.zeros((1, 1))}),
+                         (np.zeros((1, 1)), {'model_uncertainty': np.ones((1, 1))})]
+        with patch.object(wm, 'predict', side_effect=distributions):
+            result = wm.uncertainty_discrimination(fitted, in_cohort, heldout, {})
+        self.assertEqual(result['status'], 'not_evaluated')
+        self.assertIsNone(result['ratio'])
+        self.assertEqual(result['cohort_comparison']['in_distribution_cultivations'], ['11'])
+        self.assertEqual(result['cohort_comparison']['out_of_distribution_cultivations'], ['14'])
+        self.assertEqual(result['cohort_comparison']['overlapping_anchors'], 0)
+
+    def test_distinct_cohort_ratio_is_computed_when_reference_is_nonzero(self):
+        from unittest.mock import patch
+        fitted = {'uncertainty_mode': 'ensemble_std'}
+        in_cohort = {'raw': {'anchors': [{'cultivation': 11, 'index': 10}]}}
+        heldout = {'raw': {'anchors': [{'cultivation': 14, 'index': 20}]}}
+        distributions = [(np.zeros((1, 1)), {'model_uncertainty': np.full((1, 1), .1)}),
+                         (np.zeros((1, 1)), {'model_uncertainty': np.full((1, 1), .2)})]
+        with patch.object(wm, 'predict', side_effect=distributions):
+            result = wm.uncertainty_discrimination(fitted, in_cohort, heldout, {})
+        self.assertEqual(result['status'], 'discriminative')
+        self.assertAlmostEqual(result['ratio'], 2.)
+
+
 class ActionResponseGateTests(unittest.TestCase):
     """A model may only be handed to an RL policy when it shows a graded action response."""
 
     def frame(self, rows):
         import pandas as pd
+        # Each row is a separate logged event unless the caller reuses an origin on purpose.
+        rows = [{'cultivation': 13, 'origin_index': i, **row} for i, row in enumerate(rows)]
         return pd.DataFrame(rows)
 
     def test_coin_flip_direction_fails_the_gate(self):
@@ -440,9 +671,85 @@ class ActionResponseGateTests(unittest.TestCase):
                                 'selected_origins': 4, 'status': 'available'}])
         gate = wd.action_response_gate(response, coverage,
                                        {'action_response_gate': {'min_direction_agreement': .6,
-                                                                 'min_events_per_action': 5}})
-        self.assertTrue(gate['rl_eligible'])
+                                                                 'min_events_per_action': 5,
+                                                                 'min_origins_per_action': 5}})
+        self.assertTrue(gate['action_response_screen_pass'])
+        self.assertFalse(gate['rl_eligible'])
+        self.assertEqual(gate['rl_eligibility_status'], 'not_assessed')
         self.assertEqual(gate['usable_actions'], ['Pump3_Microalgae (mL)'])
+        self.assertEqual(gate['per_action'][0]['origins'], 9)
+
+    def test_partial_action_pass_does_not_open_full_controller_gate(self):
+        import world_model_training_diagnostics as wd
+        first, second = 'Pump1_NaHCO3 (mL)', 'Pump2_Microalgae (mL)'
+        response = self.frame([
+            {'group': first, 'origin_index': i, 'direction_correct': True,
+             'horizon_minutes': 15.0} for i in range(10)])
+        coverage = self.frame([
+            {'group': first, 'eligible_origins': 40, 'selected_origins': 10, 'status': 'available'},
+            {'group': second, 'eligible_origins': 0, 'selected_origins': 0, 'status': 'unavailable'}])
+        gate = wd.action_response_gate(response, coverage,
+                                       {'actions': [first, second],
+                                        'action_response_gate': {'min_direction_agreement': .6,
+                                                                 'min_events_per_action': 5,
+                                                                 'min_origins_per_action': 5}})
+        self.assertFalse(gate['rl_eligible'])
+        self.assertEqual(gate['usable_actions'], [first])
+        self.assertEqual(gate['failed_required_actions'], [second])
+
+    def test_full_response_screen_requires_every_configured_action(self):
+        import world_model_training_diagnostics as wd
+        actions = ['Pump1_NaHCO3 (mL)', 'Pump2_Molase (mL)']
+        response = self.frame([
+            {'group': action, 'origin_index': i, 'direction_correct': True,
+             'horizon_minutes': 15.0}
+            for action in actions for i in range(10)])
+        coverage = self.frame([
+            {'group': action, 'eligible_origins': 50, 'selected_origins': 10, 'status': 'available'}
+            for action in actions])
+        gate = wd.action_response_gate(response, coverage,
+                                       {'actions': actions,
+                                        'action_response_gate': {'min_direction_agreement': .6,
+                                                                 'min_events_per_action': 5,
+                                                                 'min_origins_per_action': 5}})
+        self.assertTrue(gate['action_response_screen_pass'])
+        self.assertEqual(gate['usable_actions'], actions)
+        self.assertFalse(gate['rl_eligible'])
+
+    def test_direction_agreement_averages_within_independent_origin(self):
+        import world_model_training_diagnostics as wd
+        action = 'Pump3_Microalgae (mL)'
+        response = self.frame([
+            {'group': action, 'origin_index': 1, 'direction_correct': False, 'horizon_minutes': 15.},
+            *[{'group': action, 'origin_index': 2, 'direction_correct': True, 'horizon_minutes': 15.}
+              for _ in range(20)]])
+        coverage = self.frame([{'group': action, 'eligible_origins': 50,
+                                'selected_origins': 2, 'status': 'available'}])
+        gate = wd.action_response_gate(response, coverage,
+                                       {'action_response_gate': {'min_direction_agreement': .6,
+                                                                 'min_events_per_action': 2,
+                                                                 'min_origins_per_action': 2}})
+        row = gate['per_action'][0]
+        self.assertAlmostEqual(row['direction_agreement'], .5)
+        self.assertEqual(row['origins'], 2)
+        self.assertEqual(row['status'], 'weak_response')
+
+    def test_target_rows_from_two_origins_do_not_satisfy_the_event_requirement(self):
+        """The 60S failure mode: 21 scored rows were 2 logged doses seen on 12 targets."""
+        import world_model_training_diagnostics as wd
+        rows = [{'cultivation': 13, 'origin_index': origin, 'group': 'Lampu (PWM%)',
+                 'direction_correct': True, 'horizon_minutes': 15.0}
+                for origin in (120, 240) for _ in range(10)]
+        response = self.frame(rows)
+        coverage = self.frame([{'group': 'Lampu (PWM%)', 'eligible_origins': 59,
+                                'selected_origins': 2, 'status': 'available'}])
+        gate = wd.action_response_gate(response, coverage,
+                                       {'action_response_gate': {'min_direction_agreement': .6,
+                                                                 'min_events_per_action': 5}})
+        self.assertFalse(gate['rl_eligible'])
+        self.assertEqual(gate['per_action'][0]['status'], 'insufficient_origins')
+        self.assertEqual(gate['per_action'][0]['origins'], 2)
+        self.assertIn('origins', gate['reason'])
 
     def test_unavailable_action_is_reported_not_silently_passed(self):
         import world_model_training_diagnostics as wd
@@ -547,7 +854,7 @@ class McDropoutDeterminismTests(unittest.TestCase):
         architecture = {'algorithm': 'moup_mlp', 'history_minutes': 60, 'history_steps': 24,
                         'sampling_interval_seconds': 60, 'hidden_size': 8, 'dilations': [],
                         'head_dropout': 0.0, 'head_layout': 'shared', 'attention_heads': 2,
-                        'latent_size': 4, 'moving_average_kernel': 5, 'pool_scales': [1, 4],
+                        'moving_average_kernel': 5, 'pool_scales': [1, 4],
                         'sensor_channels': len(wm.FEATURES) - len(wm.ACTIONS),
                         'action_channels': len(wm.ACTIONS), 'mc_dropout': .1,
                         'mc_passes': 6, 'mc_seed': 44, 'uncertainty_mode': 'mc_dropout',

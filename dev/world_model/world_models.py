@@ -39,7 +39,7 @@ ACTIONS = ['Pump1_NaHCO3 (mL)', 'Pump2_Molase (mL)', 'Pump3_Microalgae (mL)',
            'Aerator_RU (L/s)', 'Lampu (PWM%)']
 FEATURES = TARGETS + CONTEXT + ['1_tss(mg/L)'] + ACTIONS
 CONTROL_TARGETS = TARGETS + ['biomassa_estimasi(g/L)', '1_bod(mg/L)', '1_tss(mg/L)']
-REQUIRES = {**dict.fromkeys(['gru', 'lstm', 'tcn', 'pg_ac_tcn', 'pets_mlp', 'dlinear', 'nhits', 'tft', 'dnlssm'], ['torch']),
+REQUIRES = {**dict.fromkeys(['gru', 'lstm', 'tcn', 'pg_ac_tcn', 'pets_mlp', 'dlinear', 'nhits', 'tft'], ['torch']),
             **dict.fromkeys(['mopo_ensemble', 'moup_mlp'], ['torch']),
             **dict.fromkeys(['ridge', 'random_forest', 'gpr'], ['sklearn', 'joblib']),
             'xgboost': ['sklearn', 'xgboost', 'joblib'],
@@ -372,6 +372,7 @@ def raw_windows(frames, config, per_cultivation_cap=None, anchor_override=None):
     sequences = np.empty((count, history, len(features)), np.float32)
     extras = np.empty((count, len(ACTIONS) + 3), np.float32)
     latest = np.full((count, len(target_names)), np.nan, np.float32)
+    last = np.full((count, len(target_names)), np.nan, np.float32)
     targets = np.empty_like(latest)
     anchors, row = [], 0
     for cultivation, frame, selected in selections:
@@ -387,9 +388,11 @@ def raw_windows(frames, config, per_cultivation_cap=None, anchor_override=None):
             for j, name in enumerate(target_names):
                 if name in features:
                     latest[row, j] = anchor_values[features.index(name)]
+                    last[row, j] = sequences[row, -1, features.index(name)]
             anchors.append({'cultivation': cultivation, 'index': int(index), 'timestamp': frame.timestamp.iloc[index].isoformat()})
             row += 1
-    return {'sequence': sequences, 'features': features, 'extra': extras, 'latest': latest, 'truth': targets, 'anchors': anchors,
+    return {'sequence': sequences, 'features': features, 'extra': extras, 'latest': latest, 'last': last,
+            'truth': targets, 'anchors': anchors,
             'sampling_interval_seconds': interval, 'observation_operator': timing['observation_operator']}, pd.DataFrame(counts)
 
 
@@ -405,13 +408,29 @@ def transform(raw, preprocessing):
     extra = raw['extra'].copy()
     extra[:, :len(ACTIONS)] = (extra[:, :len(ACTIONS)] - mean[-len(ACTIONS):]) / scale[-len(ACTIONS):]
     raw = {**raw, 'features': features, 'latest': baseline_values(raw, preprocessing)}
+    # Output-only labels have no observed value to hold, so their persistence reference is
+    # the same training mean their anchor uses. Fill it here so every caller sees a
+    # finite reference table instead of NaNs on those channels.
+    if raw.get('last') is not None:
+        raw['last'] = baseline_values({'latest': raw['last']}, preprocessing)
     baseline = target_baseline(raw['latest'], preprocessing)
     y = ((raw['truth'] - baseline - np.array(preprocessing['delta_mean'])) / np.array(preprocessing['delta_scale'])).astype(np.float32)
     return {'sequence': sequence, 'extra': extra, 'flat': np.concatenate([sequence.reshape(len(y), -1), extra], axis=1),
             'y': y, 'raw': raw}
 
 
-def point_metrics(truth, predicted, latest, preprocessing, columns=None):
+def point_metrics(truth, predicted, latest, preprocessing, columns=None, last=None):
+    """Score predictions against the trivial baselines.
+
+    `latest` is the model's own delta anchor, which is a trailing mean by default. The
+    honest persistence reference is the *last observed value* (`last`), because holding
+    the final reading is strictly harder to beat than holding a trailing mean. Reporting
+    skill against the trailing mean alone overstates every model. When `last` is omitted
+    the two coincide, so older callers and their numbers are unchanged.
+
+    `macro_NRMSE_all` excludes derived output channels: a derived target is an affine copy
+    of a measured one, so averaging both double-counts a single sensor.
+    """
     targets = target_order(preprocessing)
     features = feature_order(preprocessing)
     indices = np.arange(len(targets)) if columns is None else np.array([targets.index(c) for c in columns])
@@ -420,17 +439,28 @@ def point_metrics(truth, predicted, latest, preprocessing, columns=None):
         predicted = predicted[:, indices]
     elif predicted.shape[1] != len(indices):
         raise ValueError('Prediction width does not match the scored target subset.')
+    if last is None:
+        reference = latest
+    else:
+        reference = np.asarray(last, dtype=np.float32)[:, indices]
+        # Output-only targets have no observed value to hold; fall back to their anchor,
+        # which `baseline_values` fills with the training mean.
+        reference = np.where(np.isfinite(reference), reference, latest)
     std = np.array(preprocessing['training_level_std'])[indices]
     error = predicted - truth
     rmse = np.sqrt(np.mean(error ** 2, axis=0))
-    persistence = np.sqrt(np.mean((latest - truth) ** 2, axis=0))
+    persistence = np.sqrt(np.mean((reference - truth) ** 2, axis=0))
+    anchor = np.sqrt(np.mean((latest - truth) ** 2, axis=0))
     normalized = np.divide(rmse, std, out=np.full_like(rmse, np.nan), where=std > 0)
     skill = 1 - np.divide(rmse, persistence, out=np.full_like(rmse, np.nan), where=persistence > 0)
+    anchor_skill = 1 - np.divide(rmse, anchor, out=np.full_like(rmse, np.nan), where=anchor > 0)
     names = [targets[i] for i in indices]
     methods = ['persistence' if name in features else 'training_mean' for name in names]
     table = pd.DataFrame({'target': names, 'MAE': np.mean(np.abs(error), axis=0),
                           'RMSE': rmse, 'NRMSE': normalized, 'baseline_RMSE': persistence,
                           'baseline_skill': skill, 'baseline_method': methods,
+                          'anchor_RMSE': anchor, 'anchor_skill': anchor_skill,
+                          'anchor_method': ['trailing_mean' if name in features else 'training_mean' for name in names],
                           'persistence_RMSE': np.where(np.array(methods) == 'persistence', persistence, np.nan),
                           'persistence_skill': np.where(np.array(methods) == 'persistence', skill, np.nan)})
     finite_columns = np.isfinite(predicted).all(axis=0)
@@ -439,7 +469,8 @@ def point_metrics(truth, predicted, latest, preprocessing, columns=None):
     derived = set((preprocessing.get('derived_outputs') or {}).keys())
     table['is_derived'] = [name in derived for name in names]
     active = std > 0
-    score = float(np.mean(normalized[active])) if finite_columns.all() and active.any() else np.inf
+    independent = active & ~table['is_derived'].to_numpy()
+    score = (float(np.mean(normalized[independent])) if finite_columns.all() and independent.any() else np.inf)
     headline = np.array([name in set(headline_target_names(preprocessing)) and name not in derived for name in names])
     headline_mask = active & headline
     headline_score = (float(np.mean(normalized[headline_mask]))
@@ -447,6 +478,7 @@ def point_metrics(truth, predicted, latest, preprocessing, columns=None):
     table.attrs['macro_NRMSE_all'] = score
     table.attrs['macro_NRMSE_headline'] = headline_score
     table.attrs['headline_targets'] = [names[i] for i in np.flatnonzero(headline_mask)]
+    table.attrs['baseline_reference'] = 'last_observed_value' if last is not None else 'model_anchor'
     return table, headline_score
 
 
@@ -482,15 +514,6 @@ if torch is not None:
                 self.attention = nn.MultiheadAttention(width, architecture['attention_heads'], batch_first=True)
                 self.tft_norm = nn.LayerNorm(width)
                 encoded_size = width
-            elif name == 'dnlssm':
-                latent = architecture['latent_size']
-                self.encoder = nn.LSTM(channels, width, batch_first=True)
-                self.latent_posterior = nn.Linear(width, 2 * latent)
-                self.latent_transition = nn.Sequential(nn.Linear(latent + len(ACTIONS) + 3, width), nn.Tanh(),
-                                                       nn.Linear(width, width), nn.Tanh(), nn.Linear(width, 2 * latent))
-                self.observation_emission = nn.Sequential(nn.Linear(latent, width), nn.Tanh(),
-                                                          nn.Linear(width, width), nn.Tanh(), nn.Linear(width, 2 * outputs))
-                encoded_size = 0
             elif name == 'nhits':
                 length = architecture['history_steps']
                 self.pool_scales = architecture['pool_scales']
@@ -567,7 +590,7 @@ if torch is not None:
                 self.head_layout = 'shared'
             if name == 'tft':
                 self.head_layout = 'shared'
-            if name in ['dlinear', 'nhits', 'dnlssm']:
+            if name in ['dlinear', 'nhits']:
                 pass
             elif self.head_layout == 'dedicated':
                 groups = architecture['head_groups']
@@ -585,38 +608,6 @@ if torch is not None:
                 temporal, _ = self.encoder(selected)
                 attended, _ = self.attention(temporal, temporal, temporal, need_weights=False)
                 encoded = self.tft_norm(temporal[:, -1] + attended[:, -1])
-            elif name == 'dnlssm':
-                encoded, _ = self.encoder(sequence)
-                latent_mean, raw_latent_variance = self.latent_posterior(encoded[:, -1]).chunk(2, dim=1)
-                latent_variance = (-8 + 10 * torch.sigmoid(raw_latent_variance)).exp().clamp_min(1e-8)
-                batch, dimension = latent_mean.shape
-                eye = torch.eye(dimension, device=sequence.device, dtype=sequence.dtype)
-
-                def sigma_points(mean, variance):
-                    spread = torch.sqrt(variance.clamp_min(1e-8) * dimension)
-                    offsets = spread.unsqueeze(1) * eye.unsqueeze(0)
-                    return torch.cat([mean.unsqueeze(1), mean.unsqueeze(1) + offsets,
-                                      mean.unsqueeze(1) - offsets], dim=1)
-
-                mean_weights = torch.cat([sequence.new_zeros(1), sequence.new_full((2 * dimension,), 1 / (2 * dimension))])
-                covariance_weights = mean_weights.clone()
-                covariance_weights[0] = 2.
-                transition_points = sigma_points(latent_mean, latent_variance)
-                repeated_extra = extra.unsqueeze(1).expand(-1, 2 * dimension + 1, -1)
-                transition_mean, transition_raw_variance = self.latent_transition(
-                    torch.cat([transition_points, repeated_extra], dim=-1)).chunk(2, dim=-1)
-                predicted_latent_mean = (transition_mean * mean_weights[None, :, None]).sum(dim=1)
-                transition_variance = (-8 + 10 * torch.sigmoid(transition_raw_variance)).exp()
-                predicted_latent_variance = (covariance_weights[None, :, None] *
-                    ((transition_mean - predicted_latent_mean[:, None]).square() + transition_variance)).sum(dim=1).clamp_min(1e-8)
-
-                emission_points = sigma_points(predicted_latent_mean, predicted_latent_variance)
-                emission_mean, emission_raw_variance = self.observation_emission(emission_points).chunk(2, dim=-1)
-                predicted_mean = (emission_mean * mean_weights[None, :, None]).sum(dim=1)
-                emission_variance = (-8 + 10 * torch.sigmoid(emission_raw_variance)).exp()
-                predicted_variance = (covariance_weights[None, :, None] *
-                    ((emission_mean - predicted_mean[:, None]).square() + emission_variance)).sum(dim=1).clamp_min(1e-8)
-                return predicted_mean, predicted_variance.log()
             elif name == 'dlinear':
                 # Channel-independent: keep (batch, channel, time) so the projection
                 # acts on the temporal axis, then average the per-channel forecasts.
@@ -696,7 +687,7 @@ def make_architecture(algorithm, config):
                          'artifact record a flag the network does not use.')
     if algorithm not in ['tcn', 'pg_ac_tcn'] and settings.get('head_layout', 'shared') != 'shared':
         raise ValueError(f'{algorithm}: dedicated heads are implemented for the TCN family only.')
-    head_layout = settings.get('head_layout', 'shared') if algorithm in ['tcn', 'pg_ac_tcn', 'dlinear', 'nhits', 'tft', 'dnlssm'] else 'shared'
+    head_layout = settings.get('head_layout', 'shared') if algorithm in ['tcn', 'pg_ac_tcn', 'dlinear', 'nhits', 'tft'] else 'shared'
     latest_sensor_to_head = bool(settings.get('latest_sensor_to_head', False)) if algorithm == 'tcn' else False
     targets, features = target_order(config), feature_order(config)
     dedicated_names = ['1_bod(mg/L)', 'biomassa_estimasi(g/L)', '1_tss(mg/L)']
@@ -756,7 +747,6 @@ def make_architecture(algorithm, config):
             'uncertainty_mode': resolved_uncertainty_mode(algorithm, settings.get('members', 1)),
             'head_layout': head_layout, 'head_groups': head_groups,
             'attention_heads': settings.get('attention_heads', 4),
-            'latent_size': settings.get('latent_size', 16),
             'sensor_channels': len(features) - len(ACTIONS),
             'action_channels': len(ACTIONS),
             'moving_average_kernel': settings.get('moving_average_kernel', 25),
@@ -941,7 +931,7 @@ def model_uncertainty(means, variances, mode):
 
 
 def uncertainty_discrimination(fitted, in_distribution, out_of_distribution, preprocessing):
-    """Is the uncertainty estimate informative, or effectively constant?
+    """Compare sampled training-cohort support with distinct held-out validation.
 
     A pessimism penalty u(s,a) only works if it is low where data is dense and high where
     it is sparse. Two axes are measured because they answer different questions:
@@ -949,19 +939,43 @@ def uncertainty_discrimination(fitted, in_distribution, out_of_distribution, pre
       state axis  -- ensemble disagreement (epistemic doubt about the regime)
       action axis -- distance to the logged action set (has this control input been tried)
 
-    For a controller the action axis is the operative one: a policy proposes actions, and
-    on a slow process ensemble members can agree everywhere while the action region is
-    entirely novel.
+    The held-out cultivation is a cohort-shift diagnostic, not a general OOD guarantee.
+    Ratios are treated as undefined when the reference mean is zero, rather than converted
+    to an infinite value and interpreted as strong discrimination.
     """
+    in_anchors = in_distribution.get('raw', {}).get('anchors')
+    out_anchors = out_of_distribution.get('raw', {}).get('anchors')
+    if not in_anchors or not out_anchors:
+        return {'status': 'not_evaluated', 'mode': fitted.get('uncertainty_mode'),
+                'interpretation': 'distinct cohort anchor identities are required'}
+    in_keys = {(str(row['cultivation']), int(row['index'])) for row in in_anchors}
+    out_keys = {(str(row['cultivation']), int(row['index'])) for row in out_anchors}
+    overlap = in_keys & out_keys
+    if overlap:
+        return {'status': 'not_evaluated', 'mode': fitted.get('uncertainty_mode'),
+                'interpretation': 'in-distribution and comparison cohorts overlap',
+                'overlapping_anchors': len(overlap)}
     _, in_dist = predict(fitted, in_distribution)
     _, out_dist = predict(fitted, out_of_distribution)
-    result = {'mode': fitted.get('uncertainty_mode')}
+    result = {'mode': fitted.get('uncertainty_mode'),
+              'cohort_comparison': {
+                  'reference_role': 'sampled training anchors; in-sample support only',
+                  'comparison_role': 'held-out validation cultivation; not general OOD',
+                  'in_distribution_anchors': len(in_keys),
+                  'out_of_distribution_anchors': len(out_keys),
+                  'in_distribution_cultivations': sorted({key[0] for key in in_keys}),
+                  'out_of_distribution_cultivations': sorted({key[0] for key in out_keys}),
+                  'overlapping_anchors': 0}}
     if 'model_uncertainty' in in_dist:
         in_u = np.asarray(in_dist['model_uncertainty'])
         out_u = np.asarray(out_dist['model_uncertainty'])
         in_mean, out_mean = float(in_u.mean()), float(out_u.mean())
-        ratio = out_mean / in_mean if in_mean > 0 else np.inf
-        if not np.isfinite(ratio) or ratio < 1.05:
+        ratio = out_mean / in_mean if in_mean > 1e-12 else None
+        if not np.isfinite(in_mean) or not np.isfinite(out_mean):
+            note, status = 'non-finite uncertainty values prevent comparison', 'not_evaluated'
+        elif in_mean <= 1e-12:
+            note, status = 'reference uncertainty is zero; a relative ratio is undefined', 'not_evaluated'
+        elif ratio < 1.05:
             note = ('ensemble uncertainty is nearly identical on held-out data, so a '
                     'pessimism penalty would be close to constant')
             status = 'not_discriminative'
@@ -972,14 +986,20 @@ def uncertainty_discrimination(fitted, in_distribution, out_of_distribution, pre
         result.update({'state_axis_status': status,
                        'in_distribution_mean_uncertainty': in_mean,
                        'out_of_distribution_mean_uncertainty': out_mean,
-                       'ratio': None if not np.isfinite(ratio) else ratio,
+                       'ratio': ratio,
                        'state_axis_interpretation': note})
     if 'action_novelty' in in_dist:
         in_n = np.asarray(in_dist['action_novelty'])
         out_n = np.asarray(out_dist['action_novelty'])
         in_mean, out_mean = float(in_n.mean()), float(out_n.mean())
-        ratio = out_mean / in_mean if in_mean > 0 else np.inf
-        if not np.isfinite(ratio) or ratio < 1.10:
+        ratio = out_mean / in_mean if in_mean > 1e-12 else None
+        if not np.isfinite(in_mean) or not np.isfinite(out_mean):
+            status = 'not_evaluated'
+            note = 'non-finite action novelty values prevent comparison'
+        elif in_mean <= 1e-12:
+            status = 'not_evaluated'
+            note = 'reference action novelty is zero; a relative ratio is undefined'
+        elif ratio < 1.10:
             status = 'not_discriminative'
             note = 'held-out actions sit inside the logged training action range'
         elif ratio > 1.50:
@@ -991,15 +1011,16 @@ def uncertainty_discrimination(fitted, in_distribution, out_of_distribution, pre
         result.update({'action_axis_status': status,
                        'in_distribution_action_novelty': in_mean,
                        'out_of_distribution_action_novelty': out_mean,
-                       'action_ratio': None if not np.isfinite(ratio) else ratio,
+                       'action_ratio': ratio,
                        'action_axis_interpretation': note})
     if not result.get('state_axis_status') and not result.get('action_axis_status'):
         result.update({'status': 'no_model_uncertainty',
                        'interpretation': 'this artifact exposes neither ensemble spread nor action novelty'})
     else:
-        result['status'] = result.get('action_axis_status') or result.get('state_axis_status')
-        result['interpretation'] = (result.get('action_axis_interpretation')
-                                    or result.get('state_axis_interpretation'))
+        chosen_axis = ('action' if result.get('action_axis_status') not in (None, 'not_evaluated')
+                       else 'state' if result.get('state_axis_status') is not None else 'action')
+        result['status'] = result.get(f'{chosen_axis}_axis_status')
+        result['interpretation'] = result.get(f'{chosen_axis}_axis_interpretation')
     return result
 
 
@@ -1081,16 +1102,25 @@ def score_rollout(model, cohort, preprocessing, steps, device='cpu', batch_size=
     fitted = {'kind': 'neural', 'models': [model], 'device': device,
               'preprocessing': preprocessing, 'inference_batch_size': batch_size}
     history = cohort['history'].copy()
-    # Anchor exactly as the targets were built, so training and inference agree.
     window = baseline_window_steps(preprocessing)
-    anchor_values = history_anchor(history, window)
-    latest = np.full((len(history), len(targets)), np.nan, np.float32)
+    def current_anchor(sequence):
+        anchor_values = history_anchor(sequence, window)
+        latest = np.full((len(sequence), len(targets)), np.nan, np.float32)
+        for j, name in enumerate(targets):
+            if name in features:
+                latest[:, j] = anchor_values[:, features.index(name)]
+        return latest
+
+    # Keep the no-change reference fixed at the initial forecast origin, but recompute
+    # the model's delta anchor from predicted history at each recursive step.
+    reference = baseline_values({'latest': current_anchor(history)}, preprocessing)
+    held = np.full((len(history), len(targets)), np.nan, np.float32)
     for j, name in enumerate(targets):
         if name in features:
-            latest[:, j] = anchor_values[:, features.index(name)]
-    reference = baseline_values({'latest': latest}, preprocessing)
+            held[:, j] = history[:, -1, features.index(name)]
     truth_rows, prediction_rows = [], []
     for step in range(steps):
+        latest = current_anchor(history)
         raw = {'sequence': history, 'extra': cohort['extra'][:, step],
                'latest': latest, 'truth': cohort['truth'][:, step],
                'features': features,
@@ -1107,7 +1137,8 @@ def score_rollout(model, cohort, preprocessing, steps, device='cpu', batch_size=
             next_row[:, -len(ACTIONS):] = cohort['extra'][:, step, :len(ACTIONS)]
             history = np.concatenate([history[:, 1:], next_row[:, None]], axis=1)
     table, _ = point_metrics(np.concatenate(truth_rows), np.concatenate(prediction_rows),
-                             np.tile(reference, (steps, 1)), preprocessing)
+                             np.tile(reference, (steps, 1)), preprocessing,
+                             last=np.tile(held, (steps, 1)))
     return table, float(table.attrs['macro_NRMSE_headline'])
 
 
@@ -1174,6 +1205,8 @@ def predict(fitted, prepared):
                 prepared['extra'][:, :len(ACTIONS)], reference['reference'],
                 reference.get('k', 5), mean=reference['mean'], scale=reference['scale'])
             distribution['action_novelty_k'] = reference.get('k', 5)
+        if fitted.get('calibration_scales') is not None:
+            distribution = apply_calibration(distribution, fitted['calibration_scales'])
     elif fitted['algorithm'] == 'gpr':
         delta, std = fitted['estimator'].predict(prepared['flat'], return_std=True)
         delta = delta + np.asarray(fitted.get('delta_offset', 0.))
@@ -1218,6 +1251,85 @@ def uncertainty_metrics(distribution, prepared, preprocessing):
                          'coverage_90pct': covered, 'mean_interval_width_native_units': width})
 
 
+def calibration_scales(distribution, prepared, preprocessing):
+    """Estimate per-target mixture-moment multipliers on the supplied cohort.
+
+    The factor is the observed squared residual divided by the total predictive mixture
+    variance. Applying it multiplies both component variance and member-mean deviations,
+    preserving the ensemble mean while matching the second moment on this cohort. Since
+    this is fitted on training data, it is a training-residual adjustment, not a held-out
+    calibration guarantee.
+    """
+    if distribution is None:
+        return None
+    means = np.asarray(distribution['component_means'], dtype=np.float64)
+    variances = np.maximum(np.asarray(distribution['component_variances'], dtype=np.float64), 1e-12)
+    truth = np.asarray(prepared['y'], dtype=np.float64)
+    if means.shape != variances.shape or means.ndim != 3 or truth.shape != means.shape[1:]:
+        raise ValueError('Calibration component and target shapes do not agree.')
+    mixture_mean = means.mean(axis=0)
+    mixture_variance = variances.mean(axis=0) + means.var(axis=0)
+    squared_residual = (truth - mixture_mean) ** 2
+    ratios = np.divide(squared_residual, mixture_variance,
+                       out=np.full_like(squared_residual, np.nan),
+                       where=np.isfinite(mixture_variance) & (mixture_variance > 0))
+    valid = np.isfinite(ratios)
+    scales = np.divide(np.nansum(ratios, axis=0), valid.sum(axis=0),
+                       out=np.ones(means.shape[-1], dtype=np.float64),
+                       where=valid.sum(axis=0) > 0)
+    scales = np.where(np.isfinite(scales) & (scales >= 0), scales, 1.)
+    # A single cohort cannot identify an arbitrary rescaling; keep it within a decade
+    # either side of the identity so a degenerate member cannot blow the intervals up.
+    return np.clip(scales, .1, 10.)
+
+
+def apply_calibration(distribution, calibration):
+    """Apply explicit versioned predictive-spread scaling.
+
+    Bare scale lists are historical v1 artifacts and retain their original inverse
+    scaling. New v2 metadata uses mixture-moment scaling and scales member spread and
+    component variance together while preserving the mixture mean.
+    """
+    if distribution is None or calibration is None:
+        return distribution
+    if isinstance(calibration, dict):
+        version = int(calibration.get('version', 0))
+        scales = np.asarray(calibration.get('values'), dtype=np.float64)
+    else:
+        version = 1
+        scales = np.asarray(calibration, dtype=np.float64)
+    means = np.asarray(distribution['component_means'], dtype=np.float64)
+    if means.ndim != 3 or scales.shape != (means.shape[-1],):
+        raise ValueError('Calibration scales must be one value per target.')
+    if not np.isfinite(scales).all() or np.any(scales <= 0):
+        raise ValueError('Calibration scales must be finite and positive.')
+    calibrated = {**distribution}
+    variances = np.maximum(np.asarray(distribution['component_variances'], dtype=np.float64), 1e-12)
+    if version == 1:
+        calibrated['component_variances'] = variances / scales[None, None, :]
+        if 'model_uncertainty' in distribution:
+            calibrated['model_uncertainty'] = (np.asarray(distribution['model_uncertainty'], dtype=np.float64)
+                                               / np.sqrt(scales)[None, :])
+        status = 'legacy_inverse_variance_scaling_v1'
+    elif version == 2:
+        if means.shape != variances.shape:
+            raise ValueError('Component means and variances must have matching shapes.')
+        center = means.mean(axis=0, keepdims=True)
+        calibrated['component_means'] = center + (means - center) * np.sqrt(scales)[None, None, :]
+        calibrated['component_variances'] = variances * scales[None, None, :]
+        mode = distribution.get('uncertainty_mode')
+        if mode:
+            calibrated['model_uncertainty'] = model_uncertainty(
+                calibrated['component_means'], calibrated['component_variances'], mode)
+        status = 'mixture_moment_scaling_v2'
+    else:
+        raise ValueError(f'Unsupported calibration version: {version}')
+    calibrated['calibration_scales'] = scales.tolist()
+    calibrated['calibration_version'] = version
+    calibrated['calibration_status'] = status
+    return calibrated
+
+
 def json_safe(value):
     if isinstance(value, dict):
         return {key: json_safe(item) for key, item in value.items()}
@@ -1253,6 +1365,15 @@ def save_model(fitted, output_dir, config, preprocessing, sources, index, valida
     else:
         payload = {k: v for k, v in fitted.items() if k != 'device'}
         OPTIONAL['joblib'].dump(payload, artifact)
+    calibration = fitted.get('calibration_scales')
+    if isinstance(calibration, dict):
+        calibration_values = calibration.get('values')
+        calibration_version = int(calibration.get('version'))
+        calibration_method = calibration.get('method')
+    else:
+        calibration_values = calibration
+        calibration_version = 1 if calibration is not None else None
+        calibration_method = 'legacy_inverse_variance_scaling_v1' if calibration is not None else None
     metadata = {
         'schema_version': 'world_model_v5', 'algorithm': algorithm, 'category': fitted['kind'],
         'status': 'completed', 'run_id': config['run_id'], 'artifact': artifact.name,
@@ -1274,7 +1395,18 @@ def save_model(fitted, output_dir, config, preprocessing, sources, index, valida
         'sampling_interval_seconds': time_settings(config)['sampling_interval_seconds'],
         'history_minutes': config['history_minutes'], 'history_steps': time_settings(config)['history_steps'],
         'observation_operator': time_settings(config)['observation_operator'],
-        'horizon_seconds': config['sampling_interval_seconds'], 'horizon_minutes': config['sampling_interval_seconds'] / 60,
+        # Three distinct time quantities, named so they cannot be confused:
+        #   prediction_step_*     -- width of one forecast step (the sampling interval)
+        #   prediction_horizon_*  -- how far ahead this artifact actually forecasts:
+        #                            rollout_steps x sampling interval
+        # The old bare `horizon_minutes` meant the step width while reading like a
+        # horizon, and `prediction_horizon_minutes` in Config was written and never read.
+        'prediction_step_seconds': config['sampling_interval_seconds'],
+        'prediction_step_minutes': config['sampling_interval_seconds'] / 60,
+        'prediction_horizon_seconds': rollout_settings(config['neural'][algorithm])['steps']
+                                      * config['sampling_interval_seconds'],
+        'prediction_horizon_minutes': rollout_settings(config['neural'][algorithm])['steps']
+                                      * config['sampling_interval_seconds'] / 60,
         'timestamp_convention': ('sample timestamp; value observed at timestamp' if config['sampling_interval_seconds'] == 5
                                  else 'bin start; means available after bin end'),
         'candidate_action_order': ACTIONS, 'action_semantics': config.get('action_semantics', 'historical next-bin logged exposure; conditional replay, not unknown-action online forecasting'),
@@ -1282,6 +1414,10 @@ def save_model(fitted, output_dir, config, preprocessing, sources, index, valida
         'target_transform': preprocessing.get('target_transform', 'delta'),
         'derived_outputs': preprocessing.get('derived_outputs') or {},
         'uncertainty_mode': fitted.get('uncertainty_mode'),
+        'calibration_scales': calibration_values,
+        'calibration_version': calibration_version,
+        'calibration_method': calibration_method,
+        'calibration_status': (calibration_method or 'uncalibrated'),
         'action_novelty_reference': (None if fitted.get('action_reference') is None else
                                      {'mean': fitted['action_reference']['mean'],
                                       'scale': fitted['action_reference']['scale'],
@@ -1317,9 +1453,13 @@ def save_model(fitted, output_dir, config, preprocessing, sources, index, valida
         'recovery_checkpoint': fitted.get('recovery_checkpoint'),
         'validation_event_response': fitted.get('validation_event_response', []),
         'action_response_gate': fitted.get('action_response_gate', {}),
-        'rl_eligible': (fitted.get('action_response_gate') or {}).get('rl_eligible'),
+        'action_response_screen_pass': (fitted.get('action_response_gate') or {}).get(
+            'action_response_screen_pass'),
+        'rl_eligible': False if fitted.get('action_response_gate') else None,
+        'rl_eligibility_status': ('not_assessed' if fitted.get('action_response_gate') else 'not_evaluated'),
         'uncertainty_discrimination': fitted.get('uncertainty_discrimination', {}),
         'action_coverage_limitations': fitted.get('action_coverage_limitations', []),
+        'action_sensitivity': fitted.get('action_sensitivity', []),
         'validation_event_coverage': fitted.get('validation_event_coverage', []),
         'validation_prediction_validity': fitted.get('validation_prediction_validity', []),
         'fit_seconds': fitted['fit_seconds'], 'actual_device': fitted['device'],
@@ -1427,6 +1567,23 @@ def load_model(metadata_path, device='cpu'):
                 metadata['algorithm'], architecture.get('members', 1))
         fitted['mc_passes'] = architecture.get('mc_passes')
         fitted['mc_seed'] = architecture.get('mc_seed')
+        saved_scales = metadata.get('calibration_scales')
+        if saved_scales is None:
+            fitted['calibration_scales'] = None
+        else:
+            saved_version = int(metadata.get('calibration_version', 1))
+            if saved_version not in (1, 2):
+                raise ValueError(f'Unsupported saved calibration version: {saved_version}')
+            saved_values = np.asarray(saved_scales, dtype=np.float64)
+            if (saved_values.shape != (len(target_order(metadata['preprocessing'])),)
+                    or not np.isfinite(saved_values).all() or np.any(saved_values <= 0)):
+                raise ValueError('Saved calibration must contain finite positive values for every target.')
+            fitted['calibration_scales'] = {
+                'version': saved_version,
+                'values': saved_values.tolist(),
+                'method': metadata.get('calibration_method',
+                                       'legacy_inverse_variance_scaling_v1' if saved_version == 1
+                                       else 'mixture_moment_scaling_v2')}
     return fitted, metadata
 
 
@@ -1469,6 +1626,12 @@ def recursive_metrics(fitted, frames, raw_validation, config, horizons):
                 latest[:, j] = anchor_values[:, features.index(name)]
         return latest
     initial = baseline_values({'latest': history_reference()}, fitted['preprocessing'])
+    # Persistence holds the final observed reading for the whole rollout, so the baseline
+    # is fixed at the anchor step rather than re-derived from the recursive history.
+    last_reference = np.full((len(chosen), len(targets)), np.nan, dtype=np.float32)
+    for j, name in enumerate(targets):
+        if name in features:
+            last_reference[:, j] = history[:, -1, features.index(name)]
     rows, failed_step = [], None
     cumulative = {'nonfinite_predictions': 0, 'negative_nonnegative_target_predictions': 0, 'ph_outside_0_14_predictions': 0}
     iterator = progress(range(maximum), enabled=config.get('progress_bars', False), desc='Recursive forecast steps', unit='step')
@@ -1499,7 +1662,8 @@ def recursive_metrics(fitted, frames, raw_validation, config, horizons):
                     mask = group_masks[name].get(group, np.zeros(len(chosen), bool))
                     if not mask.any():
                         continue
-                    table, _ = point_metrics(raw['truth'][mask], predicted[mask, j:j+1], initial[mask], fitted['preprocessing'], [name])
+                    table, _ = point_metrics(raw['truth'][mask], predicted[mask, j:j+1], initial[mask],
+                                              fitted['preprocessing'], [name], last=last_reference[mask])
                     row = table.iloc[0].to_dict()
                     if failed_step is not None:
                         row['prediction_status'] = 'invalid_rollout_nonfinite'
@@ -1609,18 +1773,25 @@ class WindowIndex:
         sequence = np.empty((count, self.history, len(self.features)), dtype=np.float32)
         extra = np.empty((count, len(ACTIONS) + 3), dtype=np.float32)
         latest = np.full((count, len(self.targets)), np.nan, dtype=np.float32)
+        last = np.full((count, len(self.targets)), np.nan, dtype=np.float32)
         truth = np.empty_like(latest)
+        anchors = []
         for row, position in enumerate(positions):
             cultivation, index = self.entries[position]
             store = self.stores[int(cultivation)]
             sequence[row] = store['values'][index - self.history:index]
             extra[row] = np.r_[store['values'][index, -len(ACTIONS):], store['clock'][index]]
             truth[row] = store['targets'][index]
+            anchors.append({'cultivation': int(cultivation), 'index': int(index),
+                            'timestamp': pd.Timestamp(store['timestamps'][index]).isoformat()})
             anchor_values = history_anchor(sequence[row], baseline_window_steps(self.config))
             for j, name in enumerate(self.targets):
                 if name in self.features:
                     latest[row, j] = anchor_values[self.features.index(name)]
-        return {'sequence': sequence, 'features': self.features, 'extra': extra, 'latest': latest, 'truth': truth,
+                    last[row, j] = sequence[row, -1, self.features.index(name)]
+        return {'sequence': sequence, 'features': self.features, 'extra': extra, 'latest': latest,
+                'last': last, 'truth': truth,
+                'anchors': anchors,
                 'sampling_interval_seconds': self.timing['sampling_interval_seconds'],
                 'observation_operator': self.timing['observation_operator']}
 
@@ -1691,6 +1862,7 @@ def fit_preprocessing(index, frames):
             'headline_targets': list(index.config.get('headline_targets') or []),
             'point_loss_weight_bounds': (list(index.config['point_loss_weight_bounds'])
                                          if index.config.get('point_loss_weight_bounds') is not None else None),
+            'output_only_loss_weight': float(index.config.get('output_only_loss_weight', .25)),
             'training_target_mean': boundaries['truth'].astype(np.float64).mean(axis=0).tolist(),
             'baseline_window_steps': baseline_window_steps(index.config),
             'baseline_description': (
@@ -1791,12 +1963,12 @@ def load_resume_checkpoint(metadata_path, algorithm, config, preprocessing):
                          'hidden_size', 'dilations', 'head_dropout', 'input_channels', 'outputs',
                          'log_variance_bounds', 'head_layout', 'latest_sensor_to_head',
                          'latest_sensor_names', 'latest_sensor_indices', 'head_groups',
-                         'attention_heads', 'latent_size', 'moving_average_kernel', 'pool_scales',
+                         'attention_heads', 'moving_average_kernel', 'pool_scales',
                          'sensor_channels', 'action_channels', 'mc_dropout', 'uncertainty_mode',
                          'mc_seed')
     legacy_architecture_defaults = {'head_layout': 'shared', 'latest_sensor_to_head': False,
                                     'latest_sensor_names': [], 'latest_sensor_indices': [],
-                                    'attention_heads': 4, 'latent_size': 16, 'moving_average_kernel': 25,
+                                    'attention_heads': 4, 'moving_average_kernel': 25,
                                     'mc_dropout': 0., 'uncertainty_mode': None, 'mc_seed': None,
                                     'pool_scales': [1, 4, 16],
                                     'sensor_channels': expected_architecture['sensor_channels'],
@@ -1809,7 +1981,8 @@ def load_resume_checkpoint(metadata_path, algorithm, config, preprocessing):
 
     for key in ('features', 'targets', 'actions', 'context',
                 'sampling_interval_seconds', 'history_steps', 'observation_operator',
-                'derived_outputs', 'point_loss_weight_bounds', 'baseline_window_steps'):
+                'derived_outputs', 'point_loss_weight_bounds', 'output_only_loss_weight',
+                'baseline_window_steps'):
         saved = source_preprocessing.get(key)
         current = preprocessing.get(key)
         if saved != current:
@@ -1873,7 +2046,8 @@ def treatment_validation_diagnostic(fitted, validation):
         return None, {}
     predicted, _ = predict(fitted, prepared)
     columns = fitted.get('targets', target_order(fitted['preprocessing']))
-    table, score = point_metrics(prepared['raw']['truth'], predicted, prepared['raw']['latest'], fitted['preprocessing'], columns)
+    table, score = point_metrics(prepared['raw']['truth'], predicted, prepared['raw']['latest'],
+                                 fitted['preprocessing'], columns, last=prepared['raw'].get('last'))
     priorities = [name for name in wp.PRIORITIES if name in columns]
     priority = wp.priority_summary(table, priorities) if priorities else {}
     return table, {'validation_treatment_macro_NRMSE': score,
@@ -2074,22 +2248,7 @@ def train_neural(algorithm, index, validation, preprocessing, config, device,
     if loss_name not in ['gaussian_nll', 'normalized_mse_plus_nll']:
         raise ValueError(f'Unknown neural objective: {loss_name}')
     initialization = initialization_strategy(settings, preprocessing.get('target_transform', 'delta'))
-    physics_weight = float(settings.get('physics_loss_weight', 0.))
-    physics_bounds = settings.get('physics_bounds', {})
-    if not np.isfinite(physics_weight) or physics_weight < 0:
-        raise ValueError('physics_loss_weight must be finite and nonnegative.')
-    if physics_weight > 0 and not physics_bounds:
-        raise ValueError('A nonzero physics_loss_weight requires explicit validated physics_bounds.')
-    for name, bounds in physics_bounds.items():
-        if name not in target_order(preprocessing) or not any(bounds.get(key) is not None for key in ('minimum', 'maximum')):
-            raise ValueError(f'Invalid physics bounds for target {name!r}.')
-        for key in ('minimum', 'maximum'):
-            value = bounds.get(key)
-            if value is not None and not np.isfinite(float(value)):
-                raise ValueError(f'Physics bound {key} for {name!r} must be finite.')
-        if (bounds.get('minimum') is not None and bounds.get('maximum') is not None and
-                float(bounds['minimum']) > float(bounds['maximum'])):
-            raise ValueError(f'Physics minimum exceeds maximum for {name!r}.')
+    validate_physics_settings(settings, preprocessing)
     weights = torch.as_tensor(point_loss_weights(preprocessing), device=device)
     policy = selection_policy(settings, validation)
     validate_only = policy['mode'] == 'fixed_epochs'
@@ -2373,7 +2532,7 @@ def train_neural(algorithm, index, validation, preprocessing, config, device,
         save_recovery()
         del loader, dataset, optimizer, scheduler
         gc.collect()
-    return {'algorithm': algorithm, 'kind': 'neural', 'models': models, 'architecture': architecture,
+    fitted = {'algorithm': algorithm, 'kind': 'neural', 'models': models, 'architecture': architecture,
             'preprocessing': preprocessing, 'device': device, 'fit_seconds': prior_seconds + time.perf_counter() - start,
             'inference_batch_size': config['validation_batch_size'], 'training_curve': curves,
             'uncertainty_mode': architecture.get('uncertainty_mode'),
@@ -2399,6 +2558,27 @@ def train_neural(algorithm, index, validation, preprocessing, config, device,
                 'minimum validation macro NRMSE with declared minimum improvement; resumed weights included as epoch zero; optimizer/scheduler reinitialized; on-demand windows'
                 if resuming else
                 'minimum validation macro NRMSE with declared minimum improvement; initialization included only when configured; on-demand windows')}
+    # Estimate versioned mixture-moment spread factors on training residuals. This is
+    # not a held-out calibration guarantee; it leaves point predictions unchanged.
+    calibration = None
+    positions = np.arange(len(index))
+    cap = int(config.get('calibration_max_windows', 8192))
+    if 0 < cap < len(positions):
+        positions = positions[np.linspace(0, len(positions) - 1, cap).astype(int)]
+    calibration_cohort = transform(index.raw_batch(positions), preprocessing)
+    means, variances = neural_components(models, calibration_cohort, device,
+                                         config['validation_batch_size'],
+                                         mc_passes=settings.get('mc_passes'),
+                                         mc_seed=architecture.get('mc_seed'))
+    calibration = calibration_scales({'component_means': means, 'component_variances': variances},
+                                      calibration_cohort, preprocessing)
+    if calibration is not None:
+        print(f'{algorithm}: v2 mixture-moment spread factors on {len(positions):,} training windows: '
+              f'{np.round(calibration, 3).tolist()}', flush=True)
+    fitted['calibration_scales'] = (None if calibration is None else
+                                    {'version': 2, 'values': calibration.tolist(),
+                                     'method': 'mixture_moment_scaling_v2_on_training_cohort'})
+    return fitted
 
 
 def prepare_tabular(index, preprocessing, config, directory):
@@ -2461,7 +2641,8 @@ def _train_classical(algorithm, train, validation, preprocessing, config):
 
     def validation_score(estimator, offset=0.):
         prediction = restore_levels(estimator.predict(validation['flat']) + np.asarray(offset), validation['raw']['latest'], preprocessing)
-        score = point_metrics(validation['raw']['truth'], prediction, validation['raw']['latest'], preprocessing)[1]
+        score = point_metrics(validation['raw']['truth'], prediction, validation['raw']['latest'],
+                              preprocessing, last=validation['raw'].get('last'))[1]
         _, diagnostic = treatment_validation_diagnostic(
             {'kind': 'classical', 'algorithm': algorithm, 'estimator': estimator, 'delta_offset': offset,
              'preprocessing': preprocessing}, validation)
@@ -2765,14 +2946,25 @@ def artifact_time_settings(metadata):
         raise ValueError('Artifact cadence differs between metadata and configuration.')
     if metadata['history_minutes'] != metadata['config']['history_minutes']:
         raise ValueError('Artifact history differs between metadata and configuration.')
-    if not np.isclose(metadata['horizon_minutes'] * 60, timing['sampling_interval_seconds']):
-        raise ValueError('Artifact horizon differs from its one-step time contract.')
+    # Older artifacts predate the explicit naming split and recorded only the step width
+    # under `horizon_minutes`. Read that if the new key is absent so preserved files stay
+    # interpretable; never guess a value that was not saved.
+    step_minutes = metadata.get('prediction_step_minutes', metadata.get('horizon_minutes'))
+    if step_minutes is None or not np.isclose(step_minutes * 60, timing['sampling_interval_seconds']):
+        raise ValueError('Artifact prediction step differs from its one-step time contract.')
+    if metadata.get('prediction_horizon_minutes') is not None:
+        steps = ((metadata.get('training_rollout') or {}).get('steps')
+                 or metadata['config']['neural'][metadata['algorithm']]['rollout_steps'])
+        expected = steps * timing['sampling_interval_seconds'] / 60
+        if not np.isclose(metadata['prediction_horizon_minutes'], expected):
+            raise ValueError('Artifact prediction horizon disagrees with its training rollout length.')
     if metadata['schema_version'] in ['world_model_v3', 'world_model_v4', 'world_model_v5']:
         for key in ['history_steps', 'observation_operator']:
             if metadata.get(key) != timing[key]:
                 raise ValueError(f'Artifact {key} differs from its time contract.')
-        if metadata.get('horizon_seconds') != timing['sampling_interval_seconds']:
-            raise ValueError('Artifact horizon seconds differ from its time contract.')
+        step_seconds = metadata.get('prediction_step_seconds', metadata.get('horizon_seconds'))
+        if step_seconds != timing['sampling_interval_seconds']:
+            raise ValueError('Artifact prediction step seconds differ from its time contract.')
         for key, value in timing.items():
             if metadata['preprocessing'].get(key) != value:
                 raise ValueError(f'Saved preprocessing {key} differs from its time contract.')
@@ -2824,36 +3016,131 @@ def initialize_persistence_head(model, preprocessing):
 
 
 def point_loss_weights(preprocessing):
+    """Per-target multipliers that turn standardised-delta error into NRMSE units.
+
+    The network predicts a standardised delta, so an error there maps to NRMSE units by
+    multiplying by delta_scale / training_level_std. That ratio is the honest surrogate
+    and is used unchanged.
+
+    Two corrections are needed for it to be usable:
+
+    An output-only label has no input history, so its "delta" is measured against the
+    training mean rather than a real anchor and its spread is as large as its level
+    spread; its ratio is therefore ~1.0 while a measured sensor's is ~0.05-0.2. Those
+    labels are neither observable at run time nor actionable, so they must not dominate
+    the objective. They get an explicit, configurable share instead of whatever the ratio
+    happens to be.
+
+    A derived output is an affine copy of a measured channel, and `derived_loss_mask`
+    discards its network column. Its weight must not enter the normalisation, or the
+    duplicate inflates the constant everything else is divided by.
+    """
+    targets = target_order(preprocessing)
+    features = set(feature_order(preprocessing))
+    derived = set((preprocessing.get('derived_outputs') or {}).keys())
     levels = np.array(preprocessing['training_level_std'], dtype=float)
     deltas = np.array(preprocessing['delta_scale'], dtype=float)
-    weights = np.divide(deltas, levels, out=np.zeros_like(deltas), where=levels > 0)
-    active = weights > 0
-    if not active.any():
-        raise ValueError('No target has nonzero training-level variance.')
-    weights /= np.sqrt(np.mean(weights[active] ** 2))
+    ratio = np.divide(deltas, levels, out=np.zeros_like(deltas), where=levels > 0)
+
+    learned = np.array([name not in derived for name in targets])
+    measured = np.array([name in features and name not in derived for name in targets])
+    output_only = learned & ~measured
+    if not (measured & (ratio > 0)).any():
+        raise ValueError('No measured target has nonzero training-level variance.')
+
+    weights = np.zeros_like(ratio)
+    measured_rms = np.sqrt(np.mean(ratio[measured] ** 2))
+    weights[measured] = ratio[measured] / measured_rms
+
+    share = preprocessing.get('output_only_loss_weight', .25)
+    if not np.isfinite(float(share)) or float(share) < 0:
+        raise ValueError('output_only_loss_weight must be a finite, nonnegative number.')
+    weights[output_only] = float(share)
+
     bounds = preprocessing.get('point_loss_weight_bounds')
     if bounds is not None:
         low, high = float(bounds[0]), float(bounds[1])
         if not (np.isfinite(low) and np.isfinite(high)) or low < 0 or low > high:
             raise ValueError('point_loss_weight_bounds must be two finite, increasing, nonnegative values.')
-        weights = np.clip(weights, low, high)
+        # Clipping is a safety net for the ratio-derived weights, not the objective: a
+        # narrow window silently flattens every measured channel to one value and inverts
+        # the priority it was meant to preserve. The explicit output-only share is not a
+        # ratio and is not subject to it, or the floor would simply restore the dominance.
+        weights[measured] = np.clip(weights[measured], low, high)
     return weights.astype(np.float32)
 
 
+def validate_physics_settings(settings, preprocessing):
+    """Validate the optional physical-bound penalty.
+
+    The penalty is inactive unless an experiment supplies both a positive weight and
+    explicit bounds, so the default configuration imposes no unverified kinetics. The
+    checks here exist so a malformed bound fails loudly instead of silently contributing
+    a mis-scaled gradient: a numeric weight, an explicit bound, declared target names,
+    finite non-boolean limits, and minimum not above maximum.
+    """
+    weight = settings.get('physics_loss_weight', 0.)
+    if isinstance(weight, bool):
+        raise ValueError('physics_loss_weight must be a number, not a boolean.')
+    weight = float(weight)
+    if not np.isfinite(weight) or weight < 0:
+        raise ValueError('physics_loss_weight must be finite and nonnegative.')
+    bounds = settings.get('physics_bounds', {})
+    if not isinstance(bounds, dict):
+        raise ValueError('physics_bounds must be a mapping of target name to limits.')
+    if weight > 0 and not bounds:
+        raise ValueError('A nonzero physics_loss_weight requires explicit validated physics_bounds.')
+    targets = target_order(preprocessing)
+    for name, limits in bounds.items():
+        if name not in targets:
+            raise ValueError(f'Physics bounds name undeclared target {name!r}.')
+        if not isinstance(limits, dict):
+            raise ValueError(f'Physics bounds for {name!r} must be a mapping.')
+        unknown = set(limits) - {'minimum', 'maximum'}
+        if unknown:
+            raise ValueError(f'Physics bounds for {name!r} use unknown keys {sorted(unknown)}.')
+        if not any(limits.get(key) is not None for key in ('minimum', 'maximum')):
+            raise ValueError(f'Invalid physics bounds for target {name!r}: set a minimum, a maximum, or both.')
+        for key in ('minimum', 'maximum'):
+            value = limits.get(key)
+            if value is None:
+                continue
+            if isinstance(value, bool):
+                raise ValueError(f'Physics bound {key} for {name!r} must be a number, not a boolean.')
+            if not np.isfinite(float(value)):
+                raise ValueError(f'Physics bound {key} for {name!r} must be finite.')
+        if (limits.get('minimum') is not None and limits.get('maximum') is not None and
+                float(limits['minimum']) > float(limits['maximum'])):
+            raise ValueError(f'Physics minimum exceeds maximum for {name!r}.')
+    return weight, bounds
+
+
 def physics_bound_penalty(mean, normalized_history, preprocessing, settings):
-    """Optional bound penalty; only applies bounds explicitly supplied by the experiment."""
+    """Optional bound penalty; only applies bounds explicitly supplied by the experiment.
+
+    The network emits a standardized delta, while a bound is stated in the target's native
+    unit. The reconstruction here mirrors the training loss exactly: level = anchor + delta,
+    where the anchor is the latest history reading for a residual target (or the training
+    mean for an output-only level target) and the delta is rescaled by `delta_scale` and
+    `delta_mean`. Units therefore match the configured bound; a nonmatching bound would be
+    a configuration error, not an implicit conversion.
+    """
     bounds = settings.get('physics_bounds', {})
     if not bounds or settings.get('physics_loss_weight', 0.) <= 0:
         return mean.new_zeros(())
     targets, features = target_order(preprocessing), feature_order(preprocessing)
     input_mean = mean.new_tensor(preprocessing['input_mean'])
     input_scale = mean.new_tensor(preprocessing['input_scale'])
+    # Anchor exactly as the loss does. Using the last reading here instead of the
+    # configured trailing mean silently bounds a different quantity: at a 15-step anchor
+    # on a rising channel the two differ by the whole intra-window trend.
+    anchor = history_anchor(normalized_history, baseline_window_steps(preprocessing))
     latest = mean.new_tensor(preprocessing.get('training_target_mean', preprocessing['delta_mean']))
     latest = latest.unsqueeze(0).expand(len(mean), -1).clone()
     for j, name in enumerate(targets):
         if name in features:
             index = features.index(name)
-            latest[:, j] = normalized_history[:, -1, index] * input_scale[index] + input_mean[index]
+            latest[:, j] = anchor[:, index] * input_scale[index] + input_mean[index]
     residuals = set(residual_target_order(preprocessing))
     baseline = torch.stack([latest[:, j] if name in residuals else torch.zeros_like(latest[:, j])
                             for j, name in enumerate(targets)], dim=1)
@@ -2869,7 +3156,3 @@ def physics_bound_penalty(mean, normalized_history, preprocessing, settings):
             violation = violation + torch.relu(level[:, index] - mean.new_tensor(limits['maximum'])) / scale[index]
         penalties.append(violation.square())
     return torch.stack(penalties, dim=1).mean()
-
-
-
-

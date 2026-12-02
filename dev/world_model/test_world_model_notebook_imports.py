@@ -63,6 +63,60 @@ class NotebookImportTests(unittest.TestCase):
     def test_cached_helpers_from_another_project_are_replaced(self):
         self.check_imports(cached_from_project=False)
 
+    def test_metric_comparison_figures_render_from_existing_reports(self):
+        try:
+            import matplotlib
+            matplotlib.use('Agg')
+            import world_model_plots as plots
+        except ImportError as error:
+            self.skipTest(f'Plotting dependencies are unavailable: {error}')
+        import numpy as np
+        import pandas as pd
+        import tempfile
+
+        targets = ['1_ph', '1_do(mg/L)']
+        rows = []
+        for algorithm, scale in [('reference_baseline', 1.0), ('tcn', .8), ('ridge', .7)]:
+            for target in targets:
+                rows.append({'algorithm': algorithm, 'target': target,
+                             'MAE': scale, 'RMSE': scale * 2,
+                             'baseline_skill': 1 - scale, 'anchor_skill': 1 - scale * .9})
+        rows.append({'algorithm': 'grey_box', 'target': '1_do(mg/L)',
+                     'MAE': .4, 'RMSE': .9, 'baseline_skill': .2, 'anchor_skill': .25})
+        points = pd.DataFrame(rows)
+        np.testing.assert_allclose(plots.metric_values(points, 'MSE'), points.RMSE ** 2)
+
+        recursive = pd.DataFrame([
+            {'algorithm': algorithm, 'target': target, 'group': 'all_readings',
+             'prediction_status': 'valid', 'horizon_minutes': horizon,
+             'MAE': scale * horizon, 'RMSE': scale * horizon * 2}
+            for algorithm, scale in [('reference_baseline', 1.0), ('tcn', .8)]
+            for target in targets for horizon in (1., 5.)])
+        uncertainty = pd.DataFrame([
+            {'algorithm': 'tcn', 'target': target,
+             'marginal_NLL_native_units': .5, 'mean_interval_width_native_units': 1.2}
+            for target in targets])
+
+        with tempfile.TemporaryDirectory() as directory:
+            options = {'dpi': 35, 'show': False}
+            for metric in ('MAE', 'RMSE', 'MSE'):
+                plots.target_metric_comparison(points, targets, metric, 'synthetic test', directory, options)
+                plots.recursive_target_metric_curves(recursive, targets, metric,
+                                                     'synthetic test', directory, options)
+            for metric in ('baseline_skill', 'anchor_skill'):
+                plots.target_skill_heatmap(points, targets, metric, 'synthetic test', directory, options)
+            for metric in ('marginal_NLL_native_units', 'mean_interval_width_native_units'):
+                plots.target_metric_comparison(uncertainty, targets, metric,
+                                               'synthetic test', directory, options)
+            expected = [
+                '10_target_mae_comparison.png', '10_target_rmse_comparison.png',
+                '10_target_mse_comparison.png', '13_target_baseline_skill_heatmap.png',
+                '13_target_anchor_skill_heatmap.png', '15_recursive_target_mae_curves.png',
+                '15_recursive_target_rmse_curves.png', '15_recursive_target_mse_curves.png',
+                '10_target_marginal_nll_comparison.png', '10_target_interval_width_comparison.png',
+            ]
+            self.assertTrue(all((Path(directory) / filename).is_file() for filename in expected))
+
 
 if __name__ == '__main__':
     unittest.main()

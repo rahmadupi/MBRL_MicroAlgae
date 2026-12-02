@@ -162,7 +162,9 @@ def stratified_metrics(raw, predicted, targets, preprocessing, frames, actions, 
                 selected = positions[mask]
                 if not len(selected):
                     continue
-                table, _ = metric(raw['truth'][selected], predicted[selected, j:j+1], raw['latest'][selected], preprocessing, [target])
+                table, _ = metric(raw['truth'][selected], predicted[selected, j:j+1], raw['latest'][selected],
+                                  preprocessing, [target],
+                                  **({'last': raw['last'][selected]} if raw.get('last') is not None else {}))
                 rows.append({'cultivation': int(k), 'group': group, 'observations': len(selected), **table.iloc[0].to_dict()})
     return pd.DataFrame(rows)
 
