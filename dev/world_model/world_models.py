@@ -115,8 +115,18 @@ def validate_schema(config):
     if not targets or len(set(targets)) != len(targets):
         raise ValueError('Targets must be a nonempty ordered list of unique columns.')
     features = feature_order(config)
-    if features != FEATURES or config.get('actions', ACTIONS) != ACTIONS:
-        raise ValueError('History requires the 21-channel sensor/context/action schema including measured TSS.')
+    # Extracted statistics may be APPENDED to the frozen schema, never interleaved with it:
+    # the first 21 positions must stay exactly as declared so a saved artifact can be sliced.
+    extras = features[len(FEATURES):] if len(features) > len(FEATURES) else []
+    if features[:len(FEATURES)] != FEATURES:
+        raise ValueError('History requires the 21-channel sensor/context/action schema including '
+                         'measured TSS, with any extra features appended after it.')
+    if extras and len(set(extras)) != len(extras):
+        raise ValueError('Appended history features must be unique.')
+    if extras and set(extras) & set(FEATURES):
+        raise ValueError('Appended features must not repeat a frozen schema column.')
+    if config.get('actions', ACTIONS) != ACTIONS:
+        raise ValueError('History requires the five declared action columns.')
     if '1_tss(mg/L)' in features and '1_tss(mg/L)' not in targets:
         raise ValueError('TSS history requires a TSS output for recursive feedback.')
     mode = config.get('target_transform', 'delta')
@@ -321,6 +331,147 @@ def load_frames(dataset_dir, ids, config=None):
                         'full_bins': int(frame.n_data.eq(12).sum()) if interval == 60 else None,
                         'eligible_observation_rows': int(observed_rows(frame, interval, features).sum()),
                         'quality_flags_available': 'status' in frame, 'sha256': file_hash(path)})
+    return frames, pd.DataFrame(reports)
+
+
+def recursive_rollout_requested(config):
+    """True when any trained arm would predict more than one step ahead.
+
+    Extracted features describe a window of SOURCE-cadence readings. A recursive rollout
+    carries the history row forward and only overwrites predicted targets and actions, so those
+    features would stay frozen at their last observed values for the whole horizon. They are
+    therefore excluded whenever a multi-step objective is requested, rather than silently
+    feeding a model stale inputs.
+    """
+    for settings in (config or {}).get('neural', {}).values():
+        steps = settings.get('rollout_steps', 1)
+        if isinstance(steps, (int, np.integer)) and not isinstance(steps, bool) and steps > 1:
+            return True
+        curriculum = settings.get('rollout_curriculum') or []
+        if any(isinstance(stage.get('steps'), (int, np.integer)) and stage['steps'] > 1
+               for stage in curriculum if isinstance(stage, dict)):
+            return True
+    return False
+
+
+def dataset_variant_settings(config):
+    """Which on-disk dataset a run reads, and how many history columns that implies.
+
+    `original` reads `K<nn>_sensor_<suffix>.csv` with the frozen 21-channel schema.
+    `preprocessed` reads `preprocessed_K<nn>_sensor_<suffix>.csv`, which carries the same raw
+    columns plus statistics computed from the five-second source. Those extra columns are
+    appended AFTER the frozen schema, so the first 21 positions never move and a reader can
+    slice either contract unambiguously.
+
+    When the configuration requests a recursive rollout, the extra features are dropped and the
+    run falls back to the frozen schema, because a multi-step rollout cannot refresh them.
+    """
+    settings = config or {}
+    variant = str(settings.get('dataset_variant', 'original')).lower()
+    if variant not in ('original', 'preprocessed'):
+        raise ValueError("dataset_variant must be 'original' or 'preprocessed'.")
+    dropped = variant == 'preprocessed' and recursive_rollout_requested(settings)
+    effective = 'original' if dropped else variant
+    return {'variant': effective, 'requested': variant,
+            'prefix': 'preprocessed_' if effective == 'preprocessed' else '',
+            'read_only_schema': effective == 'original',
+            'extras_dropped_for_rollout': dropped,
+            'reason': ('recursive rollout cannot refresh source-cadence features, so the '
+                       'preprocessed extras are excluded' if dropped else '')}
+
+
+def load_frames_variant(dataset_dir, ids, config=None):
+    """Load frames for the configured dataset variant.
+
+    With `dataset_variant='original'` this defers entirely to `load_frames`, so a run that does
+    not opt in is byte-identical to the previous behavior. With `preprocessed`, the frozen schema
+    is validated first and the extracted features are then appended as additional history
+    columns, which changes the input width and therefore the architecture.
+    """
+    settings = dataset_variant_settings(config)
+    if settings['extras_dropped_for_rollout']:
+        print('dataset_variant=preprocessed was requested, but a recursive rollout is configured.'
+              ' Source-cadence features cannot be refreshed during rollout, so the frozen'
+              ' 21-channel schema is used instead.', flush=True)
+        # The caller's feature list still names the extras; truncate it so every downstream
+        # width, mask and checkpoint contract matches the schema actually loaded.
+        reduced = dict(config or {})
+        reduced['features'] = list(FEATURES)
+        reduced.pop('preprocessed_features', None)
+        frames, reports = load_frames(dataset_dir, ids, reduced)
+        for frame in frames.values():
+            frame.attrs['dataset_variant'] = 'original'
+            frame.attrs['requested_variant'] = 'preprocessed'
+            frame.attrs['extras_dropped_for_rollout'] = True
+        if not reports.empty:
+            reports['dataset_variant'] = 'original'
+            reports['requested_variant'] = 'preprocessed'
+            reports['extras_dropped_for_rollout'] = True
+        return frames, reports
+    if settings['variant'] == 'original':
+        return load_frames(dataset_dir, ids, config)
+
+    targets = validate_schema(config)
+    base_features = feature_order(config)
+    interval = time_settings(config)['sampling_interval_seconds'] if config is not None else 60
+    suffix = '5detik' if interval == 5 else 'menit'
+    if interval == 5:
+        raise ValueError('The preprocessed variant is produced at the minute grid; request the '
+                         '60-second interval or regenerate from the five-second files.')
+    declared = list((config or {}).get('preprocessed_features', []))
+    frames, reports = {}, []
+    for cultivation in progress(ids, enabled=(config or {}).get('progress_bars', True),
+                                desc='Load preprocessed sources', unit='cultivation'):
+        path = Path(dataset_dir) / f"{settings['prefix']}K{cultivation:02d}_sensor_{suffix}.csv"
+        if not path.is_file():
+            raise FileNotFoundError(
+                f'Missing preprocessed source: {path}. Generate it with '
+                f'preprocess.py; no feature is synthesized at load time.')
+        columns = pd.read_csv(path, nrows=0).columns
+        numeric_columns = list(dict.fromkeys(base_features + targets))
+        required = numeric_columns + ['timestamp', 'kultivasi', 'n_data']
+        missing = set(required) - set(columns)
+        if missing:
+            raise ValueError(f'{path.name}: missing frozen-schema columns {sorted(missing)}')
+        if not declared:
+            declared = [c for c in columns
+                        if c not in set(base_features) | set(targets)
+                        | {'timestamp', 'kultivasi', 'n_data', 'hari_ke', 'status'}]
+        absent = set(declared) - set(columns)
+        if absent:
+            raise ValueError(f'{path.name}: declared preprocessed features absent {sorted(absent)}')
+        usecols = list(dict.fromkeys(required + declared))
+        frame = pd.read_csv(path, usecols=usecols,
+                            dtype=dict.fromkeys(list(dict.fromkeys(base_features + targets
+                                                                   + declared)), np.float32))
+        frame['timestamp'] = pd.to_datetime(frame['timestamp'], errors='raise')
+        if frame.timestamp.isna().any() or frame.timestamp.duplicated().any() \
+                or not frame.timestamp.is_monotonic_increasing:
+            raise ValueError(f'{path.name}: timestamps must be valid, unique, and ordered.')
+        if not frame.kultivasi.eq(cultivation).all():
+            raise ValueError(f'{path.name}: unexpected cultivation IDs.')
+        frame = frame[list(dict.fromkeys(base_features + declared + targets
+                                         + ['timestamp', 'kultivasi', 'n_data']))]
+        frame.attrs['sampling_interval_seconds'] = interval
+        frame.attrs['observation_operator'] = 'interval_mean'
+        frame.attrs['dataset_variant'] = settings['variant']
+        frame.attrs['source_file'] = path.name
+        frame.attrs['feature_order'] = list(dict.fromkeys(base_features + declared))
+        frame.attrs['frozen_schema_positions'] = len(base_features)
+        quality = wp.attach_quality(frame, targets, interval,
+                                    (config or {}).get('quality_diagnostics', {}))
+        frame.attrs['quality_summary'] = quality.to_dict('records')
+        frames[cultivation] = frame
+        reports.append({'cultivation': cultivation, 'file': path.name, 'rows': len(frame),
+                        'start': frame.timestamp.min(), 'end': frame.timestamp.max(),
+                        'sampling_interval_seconds': interval,
+                        'observation_operator': frame.attrs['observation_operator'],
+                        'dataset_variant': settings['variant'],
+                        'history_columns': len(frame.attrs['feature_order']),
+                        'extra_features': len(declared),
+                        'full_bins': int(frame.n_data.eq(12).sum()),
+                        'quality_flags_available': 'status' in frame,
+                        'sha256': file_hash(path)})
     return frames, pd.DataFrame(reports)
 
 

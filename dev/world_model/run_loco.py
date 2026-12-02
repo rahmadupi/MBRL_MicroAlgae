@@ -45,6 +45,10 @@ def parse_args():
     parser.add_argument('--rollout-steps', type=int, default=1,
                         help='Recursive training rollout length in sampling steps. 1 is the '
                              'one-step objective; 15 at 60-second cadence is a 15-minute horizon.')
+    parser.add_argument('--dataset-variant', default=None, choices=['original', 'preprocessed'],
+                        help='Read the frozen 21-channel source (original) or the preprocessed '
+                             'files carrying statistics from the five-second source. The extra '
+                             'features are appended, so input width and architecture differ.')
     parser.add_argument('--history-minutes', type=int, default=None,
                         help='Rolling input history in minutes. The TCN receptive field follows it, '
                              'so a longer window costs more memory per epoch. Separate from '
@@ -200,6 +204,8 @@ def main():
             parameters['PHYSICS_LOSS_WEIGHT'] = args.physics_weight
         if args.history_minutes is not None:
             parameters['HISTORY_MINUTES'] = args.history_minutes
+        if args.dataset_variant is not None:
+            parameters['DATASET_VARIANT'] = args.dataset_variant
         executed = log_dir / f'{label}_training.ipynb'
         try:
             run_notebook(NOTEBOOKS / 'training.ipynb', parameters, executed, args.timeout_seconds)
